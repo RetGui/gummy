@@ -4,13 +4,13 @@ fn main() -> Result<(), gummy::GummyError> {
     let mut gummy: GummyTree<()> = GummyTree::new();
 
     let child = gummy.new_leaf(Style {
-        size: Size { width: Dimension::from_percent(0.5), height: Dimension::AUTO },
+        size: Size { width: Dimension::from_percent(0.5_f32), height: Dimension::AUTO },
         ..Default::default()
     })?;
 
     let node = gummy.new_with_children(
         Style {
-            size: Size { width: Dimension::from_length(100.0), height: Dimension::from_length(100.0) },
+            size: Size { width: Dimension::from_length(100.0_f32), height: Dimension::from_length(100.0_f32) },
             justify_content: JustifyContent::CENTER,
             ..Default::default()
         },

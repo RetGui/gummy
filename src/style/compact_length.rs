@@ -229,6 +229,8 @@ impl CompactLength {
     pub const FIT_CONTENT_PX_TAG: usize = 0b00010111;
     /// The tag indicating a fit-content value with percent limit
     pub const FIT_CONTENT_PERCENT_TAG: usize = 0b00011111;
+    /// The tag indicating a fit-content value
+    pub const FIT_CONTENT_TAG: usize = 0b00111111;
 }
 
 impl CompactLength {
@@ -286,6 +288,16 @@ impl CompactLength {
     #[inline(always)]
     pub const fn max_content() -> Self {
         Self(CompactLengthInner::from_tag(Self::MAX_CONTENT_TAG))
+    }
+
+    /// The size should be the "fit-content" size.
+    /// The size should be computed according to the "fit content" formula:
+    ///     `min(max-content, max(min-content, stretch))`
+    ///    - `min_content` is the [min-content](Self::min_content) size
+    ///    - `max_content` is the [max-content](Self::max_content) size
+    #[inline(always)]
+    pub const fn fit_content() -> Self {
+        Self(CompactLengthInner::from_tag(Self::FIT_CONTENT_TAG))
     }
 
     /// The size should be computed according to the "fit content" formula:
@@ -531,6 +543,7 @@ impl<'de> serde::Deserialize<'de> for CompactLength {
                 | CompactLength::FIT_CONTENT_PX_TAG
                 | CompactLength::FIT_CONTENT_PERCENT_TAG
                 | CompactLength::FR_TAG
+                | CompactLength::FIT_CONTENT_TAG
         ) {
             Ok(value)
         } else {

@@ -690,7 +690,7 @@ impl FromPercent for MaxTrackSizingFunction {
 }
 impl GummyFitContent for MaxTrackSizingFunction {
     fn fit_content(argument: LengthPercentage) -> Self {
-        Self(CompactLength::fit_content(argument))
+        Self(<CompactLength as GummyFitContent>::fit_content(argument))
     }
 }
 impl FromFr for MaxTrackSizingFunction {
