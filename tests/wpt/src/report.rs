@@ -74,6 +74,7 @@ impl ReftestReport {
 pub struct ArtifactWriter {
     output_dir: PathBuf,
     images_dir: PathBuf,
+    failure_images_only: bool,
 }
 
 #[derive(Default)]
@@ -180,7 +181,7 @@ fn collect_category_ids(node: &ReportNode<'_>, path: &str, ids: &mut BTreeMap<St
 }
 
 impl ArtifactWriter {
-    pub fn prepare() -> Result<Self> {
+    pub fn prepare(failure_images_only: bool) -> Result<Self> {
         let output_dir = target_dir().join("wpt");
         let images_dir = output_dir.join("artifacts");
 
@@ -206,7 +207,11 @@ impl ArtifactWriter {
         fs::create_dir_all(&images_dir)
             .with_context(|| format!("failed to create WPT artifact directory at {}", images_dir.display()))?;
 
-        Ok(Self { output_dir, images_dir })
+        Ok(Self { output_dir, images_dir, failure_images_only })
+    }
+
+    pub fn should_save_images(&self, status: TestStatus) -> bool {
+        !self.failure_images_only || matches!(status, TestStatus::Fail | TestStatus::Error)
     }
 
     pub fn save_image(&self, index: usize, kind: &str, rgba: &[u8], width: usize, height: usize) -> Result<String> {
@@ -989,6 +994,19 @@ fn difference_image(actual: &[u8], expected: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_images_only_keeps_diagnostics_for_failures_and_errors() {
+        let mut writer =
+            ArtifactWriter { output_dir: PathBuf::new(), images_dir: PathBuf::new(), failure_images_only: true };
+        assert!(!writer.should_save_images(TestStatus::Pass));
+        assert!(!writer.should_save_images(TestStatus::Skip));
+        assert!(writer.should_save_images(TestStatus::Fail));
+        assert!(writer.should_save_images(TestStatus::Error));
+
+        writer.failure_images_only = false;
+        assert!(writer.should_save_images(TestStatus::Pass));
+    }
 
     #[test]
     fn difference_image_marks_mismatches_red_over_faded_context() {
