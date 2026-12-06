@@ -260,7 +260,10 @@ impl FromCss for Dimension {
         match parser.next()?.clone() {
             Token::Percentage { unit_value, .. } => Ok(Self::percent(unit_value)),
             Token::Dimension { unit, value, .. } if unit == "px" => Ok(Self::length(value)),
-            Token::Ident(ident) if ident == "auto" => Ok(Self::auto()),
+            Token::Ident(ident) if ident.eq_ignore_ascii_case("auto") => Ok(Self::auto()),
+            Token::Ident(ident) if ident.eq_ignore_ascii_case("min-content") => Ok(Self::min_content()),
+            Token::Ident(ident) if ident.eq_ignore_ascii_case("max-content") => Ok(Self::max_content()),
+            Token::Ident(ident) if ident.eq_ignore_ascii_case("fit-content") => Ok(Self::fit_content()),
             token => Err(parser.new_unexpected_token_error(token))?,
         }
     }
@@ -313,6 +316,20 @@ impl Dimension {
     #[inline(always)]
     pub const fn fit_content() -> Self {
         Self(CompactLength::fit_content())
+    }
+
+    /// The constraint a sizing keyword uses to measure its contents.
+    pub(crate) fn content_size_constraint(self, available: super::AvailableSpace) -> Option<super::AvailableSpace> {
+        match self.tag() {
+            CompactLength::MIN_CONTENT_TAG => Some(super::AvailableSpace::MinContent),
+            CompactLength::MAX_CONTENT_TAG => Some(super::AvailableSpace::MaxContent),
+            CompactLength::FIT_CONTENT_TAG => Some(available),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_content_sized(self) -> bool {
+        self.content_size_constraint(super::AvailableSpace::MaxContent).is_some()
     }
 
     /// A `calc()` value. The value passed here is treated as an opaque handle to

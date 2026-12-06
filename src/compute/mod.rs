@@ -64,14 +64,20 @@ use crate::{CacheTree, MaybeMath, MaybeResolve};
 pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, available_space: Size<AvailableSpace>) {
     let mut known_dimensions = Size::NONE;
 
-    #[cfg(feature = "block_layout")]
     {
         use crate::BoxSizing;
 
         let parent_size = available_space.into_options();
         let style = tree.get_core_container_style(root);
-
-        if style.is_block() {
+        let is_block = cfg!(feature = "block_layout") && style.is_block();
+        let preferred = style.size();
+        let minimum = style.min_size();
+        let maximum = style.max_size();
+        let has_intrinsic = [preferred, minimum, maximum]
+            .iter()
+            .any(|size| size.width.is_content_sized() || size.height.is_content_sized());
+        let intrinsic_leaf = has_intrinsic && tree.child_count(root) == 0;
+        if is_block || intrinsic_leaf {
             // Pull these out earlier to avoid borrowing issues
             let aspect_ratio = style.aspect_ratio();
             let margin = style.margin().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
@@ -81,22 +87,35 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
             let box_sizing_adjustment =
                 if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
-            let min_size = style
-                .min_size()
-                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let max_size = style
-                .max_size()
-                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment);
-            let clamped_style_size = style
-                .size()
-                .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-                .maybe_apply_aspect_ratio(aspect_ratio)
-                .maybe_add(box_sizing_adjustment)
+            let [mut style_size, mut min_size, mut max_size] = [preferred, minimum, maximum].map(|dimension| {
+                dimension
+                    .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+                    .maybe_apply_aspect_ratio(aspect_ratio)
+                    .maybe_add(box_sizing_adjustment)
+            });
+            drop(style);
+
+            let stretch_width = if is_block && !preferred.width.is_content_sized() {
+                parent_size.width.maybe_sub(margin.horizontal_axis_sum())
+            } else {
+                None
+            };
+            if has_intrinsic {
+                let cross = Size {
+                    width: stretch_width.filter(|_| preferred.width.is_auto() && style_size.width.is_none()),
+                    height: None,
+                }
                 .maybe_clamp(min_size, max_size);
+                common::resolve_child_intrinsic_sizes(
+                    tree,
+                    root,
+                    parent_size,
+                    available_space,
+                    cross,
+                    [&mut style_size, &mut min_size, &mut max_size],
+                    (!intrinsic_leaf).then_some(crate::AbsoluteAxis::Vertical),
+                );
+            }
 
             // If both min and max in a given axis are set and max <= min then this determines the size in that axis
             let min_max_definite_size = min_size.zip_map(max_size, |min, max| match (min, max) {
@@ -105,18 +124,40 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
             });
 
             // Block nodes automatically stretch fit their width to fit available space if available space is definite
-            let available_space_based_size = Size {
-                width: available_space.width.into_option().maybe_sub(margin.horizontal_axis_sum()),
-                height: None,
-            };
-
-            let styled_based_known_dimensions = known_dimensions
-                .or(min_max_definite_size)
-                .or(clamped_style_size)
-                .or(available_space_based_size)
+            known_dimensions = min_max_definite_size
+                .or(style_size.maybe_clamp(min_size, max_size))
+                .or(Size { width: stretch_width, height: None })
                 .maybe_max(padding_border_size);
 
-            known_dimensions = styled_based_known_dimensions;
+            if has_intrinsic {
+                known_dimensions = known_dimensions.maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
+                if !intrinsic_leaf {
+                    // The block container resolves its own height after layout of its children.
+                    known_dimensions.height = None;
+                } else {
+                    // A measured root has no parent to apply its intrinsic limits. Resolve
+                    // width first so its final measurement wraps at the clamped width.
+                    use crate::AbsoluteAxis::{Horizontal, Vertical};
+                    for axis in [Horizontal, Vertical] {
+                        if known_dimensions.get_abs(axis).is_none()
+                            && [minimum, maximum].iter().any(|s| s.get_abs(axis).is_content_sized())
+                        {
+                            let measured = tree.measure_child_size(
+                                root,
+                                known_dimensions,
+                                parent_size,
+                                available_space,
+                                SizingMode::ContentSize,
+                                axis,
+                                Line::FALSE,
+                            );
+                            let clamped = measured.maybe_clamp(min_size.get_abs(axis), max_size.get_abs(axis));
+                            known_dimensions =
+                                known_dimensions.with_abs(axis, Some(clamped.max(padding_border_size.get_abs(axis))));
+                        }
+                    }
+                }
+            }
         }
     }
 

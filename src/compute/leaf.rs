@@ -53,8 +53,16 @@ where
                 .maybe_resolve(parent_size, &resolve_calc_value)
                 .maybe_apply_aspect_ratio(aspect_ratio)
                 .maybe_add(box_sizing_adjustment);
-            let style_max_size =
-                style.max_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment);
+            // The parent has already clamped a known size against the intrinsic minimum.
+            // Reapplying a smaller maximum here would undo that minimum.
+            let style_max_size = style
+                .max_size()
+                .maybe_resolve(parent_size, &resolve_calc_value)
+                .maybe_add(box_sizing_adjustment)
+                .zip_map(
+                    style.min_size().zip_map(known_dimensions, |min, known| known.filter(|_| min.is_content_sized())),
+                    |max, minimum| max.maybe_max(minimum),
+                );
 
             let node_size = known_dimensions.or(style_size);
             (node_size, style_min_size, style_max_size, aspect_ratio)

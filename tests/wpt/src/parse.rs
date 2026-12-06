@@ -143,6 +143,16 @@ mod font_context_tests {
         assert!(background.value.contains("green"));
         assert!(!background.value.contains("90degree"));
     }
+
+    #[test]
+    fn fit_content_flex_basis_reaches_layout() {
+        let html = "<style>@supports (flex-basis: fit-content) { div { flex-basis: FIT-CONTENT } }</style><div></div>";
+        let declarations = active_declarations_with_path(html, None).unwrap();
+        let basis = declarations.iter().find(|declaration| declaration.property == "flex-basis").unwrap();
+        let mut style = Style::default();
+        apply_declaration(&mut style, &mut RenderStyle::default(), basis, 16.0, None);
+        assert_eq!(style.flex_basis, Dimension::fit_content());
+    }
 }
 
 fn parse_document_rules_with_path(document: &Html, source_path: Option<&Path>) -> anyhow::Result<Vec<Rule>> {
@@ -568,6 +578,7 @@ fn supports_declaration(property_id: &PropertyId<'_>, value: &str) -> bool {
     ) {
         Ok(Property::Unparsed(_)) => {
             matches!(value.trim(), "initial" | "inherit" | "unset" | "revert" | "revert-layer")
+                || (matches!(property_id, PropertyId::FlexBasis(_)) && value.parse::<Dimension>().is_ok())
         }
         Ok(Property::Custom(_)) | Err(_) => false,
         Ok(_) => true,
@@ -583,7 +594,7 @@ pub fn apply_declaration(
 ) {
     if let Some(property) = &declaration.parsed {
         if matches!(property, Property::Unparsed(_) | Property::Custom(_))
-            && matches!(declaration.property.as_str(), "float" | "clear" | "writing-mode")
+            && matches!(declaration.property.as_str(), "float" | "clear" | "writing-mode" | "flex-basis")
         {
             apply_unparsed_declaration(style, render_style, &declaration.property, &declaration.value, inherited);
             return;
@@ -1530,12 +1541,10 @@ pub fn css_dimension(value: &lightningcss::properties::size::Size, font_size: f3
     match value {
         Size::Auto => Some(Dimension::auto()),
         Size::LengthPercentage(value) => css_length_percentage(value, font_size).map(Into::into),
-        Size::MinContent(_)
-        | Size::MaxContent(_)
-        | Size::FitContent(_)
-        | Size::FitContentFunction(_)
-        | Size::Stretch(_)
-        | Size::Contain => Some(Dimension::auto()),
+        Size::MinContent(_) => Some(Dimension::min_content()),
+        Size::MaxContent(_) => Some(Dimension::max_content()),
+        Size::FitContent(_) => Some(Dimension::fit_content()),
+        Size::FitContentFunction(_) | Size::Stretch(_) | Size::Contain => Some(Dimension::auto()),
     }
 }
 
@@ -1543,10 +1552,10 @@ pub fn css_max_dimension(value: &lightningcss::properties::size::MaxSize, font_s
     use lightningcss::properties::size::MaxSize;
     match value {
         MaxSize::LengthPercentage(value) => css_length_percentage(value, font_size).map(Into::into),
+        MaxSize::MinContent(_) => Some(Dimension::min_content()),
+        MaxSize::MaxContent(_) => Some(Dimension::max_content()),
+        MaxSize::FitContent(_) => Some(Dimension::fit_content()),
         MaxSize::None
-        | MaxSize::MinContent(_)
-        | MaxSize::MaxContent(_)
-        | MaxSize::FitContent(_)
         | MaxSize::FitContentFunction(_)
         | MaxSize::Stretch(_)
         | MaxSize::Contain => Some(Dimension::auto()),

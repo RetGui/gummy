@@ -4,7 +4,7 @@
 
 use crate::geometry::Size;
 use crate::style::AvailableSpace;
-use crate::tree::{LayoutInput, LayoutOutput, RunMode};
+use crate::tree::{LayoutInput, LayoutOutput, RunMode, SizingMode};
 use crate::RequestedAxis;
 
 /// The number of cache entries for each node in the tree
@@ -89,6 +89,8 @@ struct CacheKey {
     kd_available_space: u64,
     /// The initial cached size of the parent's node
     parent_size: u64,
+    /// Content probes and styled layout can have identical space constraints but different results.
+    sizing_mode: SizingMode,
 }
 
 impl CacheKey {
@@ -118,6 +120,7 @@ impl From<&LayoutInput> for CacheKey {
         Self {
             kd_available_space: size_mixed_cache_key(input.known_dimensions, input.available_space),
             parent_size: (size_option_cache_key(input.parent_size) & NON_SIGN_BITS_MASK) | extra_bits,
+            sizing_mode: input.sizing_mode,
         }
     }
 }
@@ -228,9 +231,17 @@ impl Cache {
             RunMode::PerformLayout => self.final_layout_entry.filter(|entry| entry.key == key).map(|e| e.content),
             RunMode::ComputeSize => {
                 for entry in self.measure_entries.iter().flatten() {
-                    if entry.key.kd_available_space == key.kd_available_space
-                        && (entry.key.x_axis_parent_size() == key.x_axis_parent_size())
-                    {
+                    // A content probe can return just one axis, and a percentage-height
+                    // descendant can affect its intrinsic width through an aspect ratio.
+                    let matches = match key.sizing_mode {
+                        SizingMode::ContentSize => entry.key == key,
+                        SizingMode::InherentSize => {
+                            entry.key.sizing_mode == key.sizing_mode
+                                && entry.key.kd_available_space == key.kd_available_space
+                                && entry.key.x_axis_parent_size() == key.x_axis_parent_size()
+                        }
+                    };
+                    if matches {
                         return Some(LayoutOutput::from_outer_size(entry.content));
                     }
                 }
@@ -252,6 +263,15 @@ impl Cache {
             RunMode::ComputeSize => {
                 self.is_empty = false;
                 let cache_slot = Self::compute_cache_slot(input.known_dimensions, input.available_space);
+                // Different axes can need the same slot. Keep both measurements when
+                // another slot is free, so nested flex layouts can reuse each pass.
+                let cache_slot = if self.measure_entries[cache_slot].is_some_and(|e| e.key != key) {
+                    self.measure_entries.iter().position(|entry| entry.is_some_and(|e| e.key == key))
+                        .or_else(|| self.measure_entries.iter().position(Option::is_none))
+                        .unwrap_or(cache_slot)
+                } else {
+                    cache_slot
+                };
                 self.measure_entries[cache_slot] = Some(CacheEntry { key, content: layout_output.size });
             }
             RunMode::PerformHiddenLayout => {}

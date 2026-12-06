@@ -308,9 +308,16 @@ where
         //   - Else call the passed closure (below) to compute the result
         //
         // If there was no cache match and a new result needs to be computed then that result will be added to the cache
+        let has_children = self.child_count(node_id) > 0;
+        let mut inputs = inputs;
+        if !has_children && inputs.sizing_mode == crate::SizingMode::ContentSize {
+            // Leaf content measurement returns both axes; its padding and border
+            // percentages depend only on the parent's width.
+            inputs.axis = crate::RequestedAxis::Both;
+            inputs.parent_size.height = None;
+        }
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             let display_mode = tree.gummy.nodes[node_id.into()].style.display;
-            let has_children = tree.child_count(node_id) > 0;
 
             debug_log!(display_mode);
             debug_log_node!(inputs);
