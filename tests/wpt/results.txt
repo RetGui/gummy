@@ -7032,7 +7032,7 @@ css/css-grid/stretch-grid-item-text-input-overflow.html SKIP
 css/css-grid/subgrid/abs-pos-001.html FAIL
 css/css-grid/subgrid/abs-pos-002.html FAIL
 css/css-grid/subgrid/alignment-in-subgridded-axes-002.html SKIP
-css/css-grid/subgrid/auto-track-sizing-001.html FAIL
+css/css-grid/subgrid/auto-track-sizing-001.html PASS
 css/css-grid/subgrid/auto-track-sizing-002.html FAIL
 css/css-grid/subgrid/auto-track-sizing-003.html PASS
 css/css-grid/subgrid/auto-track-sizing-004.html FAIL

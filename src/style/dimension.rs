@@ -329,7 +329,7 @@ impl Dimension {
     }
 
     pub(crate) fn is_content_sized(self) -> bool {
-        self.content_size_constraint(super::AvailableSpace::MaxContent).is_some()
+        self.0.primary_tag() == CompactLength::MIN_CONTENT_TAG
     }
 
     /// A `calc()` value. The value passed here is treated as an opaque handle to

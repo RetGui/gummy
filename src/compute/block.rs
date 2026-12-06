@@ -346,6 +346,7 @@ struct BlockItem {
 
 impl BlockItem {
     /// Resolve width keywords at this constraint. Fit-content depends on the available float slot.
+    #[inline]
     fn sizes_for_available_width(
         &self,
         tree: &mut impl LayoutPartialTree,
@@ -403,31 +404,42 @@ pub fn compute_block_layout(
     let (mut size, mut min_size, mut max_size) = (resolve(preferred), resolve(minimum), resolve(maximum));
     drop(style);
     let clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
-        resolve_intrinsic_sizes(
-            tree,
-            node_id,
-            parent_size,
-            inputs.available_space,
-            [preferred, minimum, maximum],
-            [&mut size, &mut min_size, &mut max_size],
-            known_dimensions,
-            |tree, axis, constraint, cross_size| {
-                // Measure the contents before applying this box's minimum and maximum.
-                // https://www.w3.org/TR/css-sizing-3/#intrinsic-sizes
-                let probe = LayoutInput {
-                    known_dimensions: cross_size,
-                    available_space: inputs.available_space.with_abs(axis, constraint),
-                    run_mode: RunMode::ComputeSize,
-                    axis: axis.into(),
-                    sizing_mode: SizingMode::ContentSize,
-                    ..inputs
-                };
-                let mut bfc = BlockFormattingContext::new();
-                compute_inner(tree, node_id, probe, &mut bfc.root_block_context(), cross_size, Size::NONE, Size::NONE)
+        if [preferred, minimum, maximum].iter().any(|s| s.width.is_content_sized() || s.height.is_content_sized()) {
+            resolve_intrinsic_sizes(
+                tree,
+                node_id,
+                parent_size,
+                inputs.available_space,
+                [preferred, minimum, maximum],
+                [&mut size, &mut min_size, &mut max_size],
+                known_dimensions,
+                |tree, axis, constraint, cross_size| {
+                    // Measure the contents before applying this box's minimum and maximum.
+                    // https://www.w3.org/TR/css-sizing-3/#intrinsic-sizes
+                    let probe = LayoutInput {
+                        known_dimensions: cross_size,
+                        available_space: inputs.available_space.with_abs(axis, constraint),
+                        run_mode: RunMode::ComputeSize,
+                        axis: axis.into(),
+                        sizing_mode: SizingMode::ContentSize,
+                        ..inputs
+                    };
+                    let mut bfc = BlockFormattingContext::new();
+                    compute_inner(
+                        tree,
+                        node_id,
+                        probe,
+                        &mut bfc.root_block_context(),
+                        (padding, border),
+                        cross_size,
+                        Size::NONE,
+                        Size::NONE,
+                    )
                     .size
                     .get_abs(axis)
-            },
-        );
+                },
+            );
+        }
         size.maybe_clamp(min_size, max_size)
     } else {
         if let Ok(axis) = AbsoluteAxis::try_from(inputs.axis) {
@@ -469,7 +481,9 @@ pub fn compute_block_layout(
     // Unwrap the block formatting context if one was passed, or else create a new one
     debug_log!("BLOCK");
     let inputs = LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs };
-    let mut layout = |ctx: &mut BlockContext<'_>| compute_inner(tree, node_id, inputs, ctx, size, min_size, max_size);
+    let mut layout = |ctx: &mut BlockContext<'_>| {
+        compute_inner(tree, node_id, inputs, ctx, (padding, border), size, min_size, max_size)
+    };
     match block_ctx {
         Some(inherited_bfc) if !is_scroll_container => layout(inherited_bfc),
         _ => layout(&mut BlockFormattingContext::new().root_block_context()),
@@ -482,6 +496,7 @@ fn compute_inner(
     node_id: NodeId,
     inputs: LayoutInput,
     #[allow(unused_mut)] mut block_ctx: &mut BlockContext<'_>,
+    (padding, border): (Rect<f32>, Rect<f32>),
     size: Size<Option<f32>>,
     min_size: Size<Option<f32>>,
     max_size: Size<Option<f32>>,
@@ -495,8 +510,6 @@ fn compute_inner(
     let raw_border = style.border();
     let raw_margin = style.margin();
     let aspect_ratio = style.aspect_ratio();
-    let padding = raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-    let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let direction = style.direction();
 
     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
@@ -600,11 +613,14 @@ fn compute_inner(
     // (`parent_size`), not the box's own width. These only differ when the box has a
     // non-stretch width. Fall back to the box's own width when the parent size is
     // unknown (e.g. at the root of the layout tree).
-    let percentage_resolution_width = parent_size.width.unwrap_or(container_outer_width);
-    let resolved_padding =
-        raw_padding.resolve_or_zero(Some(percentage_resolution_width), |val, basis| tree.calc(val, basis));
-    let resolved_border =
-        raw_border.resolve_or_zero(Some(percentage_resolution_width), |val, basis| tree.calc(val, basis));
+    let (resolved_padding, resolved_border) = if parent_size.width.is_some() {
+        (padding, border)
+    } else {
+        (
+            raw_padding.resolve_or_zero(Some(container_outer_width), |val, basis| tree.calc(val, basis)),
+            raw_border.resolve_or_zero(Some(container_outer_width), |val, basis| tree.calc(val, basis)),
+        )
+    };
     let resolved_content_box_inset = resolved_padding + resolved_border + scrollbar_gutter;
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
     let (
@@ -772,20 +788,22 @@ fn compute_inner(
 
     // 5. Perform hidden layout on hidden children
     let len = tree.child_count(node_id);
-    for order in 0..len {
-        let child = tree.get_child_id(node_id, order);
-        let child_style = tree.get_block_child_style(child);
-        if child_style.box_generation_mode() == BoxGenerationMode::None {
-            drop(child_style);
-            tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
-            tree.perform_child_layout(
-                child,
-                Size::NONE,
-                Size::NONE,
-                Size::MAX_CONTENT,
-                SizingMode::InherentSize,
-                Line::FALSE,
-            );
+    if items.len() != len {
+        for order in 0..len {
+            let child = tree.get_child_id(node_id, order);
+            let child_style = tree.get_block_child_style(child);
+            if child_style.box_generation_mode() == BoxGenerationMode::None {
+                drop(child_style);
+                tree.set_unrounded_layout(child, &Layout::with_order(order as u32));
+                tree.perform_child_layout(
+                    child,
+                    Size::NONE,
+                    Size::NONE,
+                    Size::MAX_CONTENT,
+                    SizingMode::InherentSize,
+                    Line::FALSE,
+                );
+            }
         }
     }
 
@@ -1224,7 +1242,10 @@ fn perform_final_layout_on_in_flow_children(
 
             let slot_space =
                 available_space.map_width(|_| AvailableSpace::Definite(stretch_width + item_non_auto_x_margin_sum));
-            [item.size, item.min_size, item.max_size] = item.sizes_for_available_width(tree, parent_size, slot_space);
+            if item.intrinsic_axes.width {
+                [item.size, item.min_size, item.max_size] =
+                    item.sizes_for_available_width(tree, parent_size, slot_space);
+            }
             // Tables and replaced elements are not stretch-sized: they resolve their own
             // size (for replaced elements an auto width resolves to the intrinsic size
             // <https://www.w3.org/TR/CSS22/visudet.html#block-replaced-width>)

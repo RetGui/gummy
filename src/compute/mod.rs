@@ -62,135 +62,84 @@ use crate::{CacheTree, MaybeMath, MaybeResolve};
 
 /// Compute layout for the root node in the tree
 pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, available_space: Size<AvailableSpace>) {
-    let mut known_dimensions = Size::NONE;
-
-    {
-        use crate::BoxSizing;
-
-        let parent_size = available_space.into_options();
-        let style = tree.get_core_container_style(root);
-        let is_block = cfg!(feature = "block_layout") && style.is_block();
-        let preferred = style.size();
-        let minimum = style.min_size();
-        let maximum = style.max_size();
-        let has_intrinsic = [preferred, minimum, maximum]
-            .iter()
-            .any(|size| size.width.is_content_sized() || size.height.is_content_sized());
-        let intrinsic_leaf = has_intrinsic && tree.child_count(root) == 0;
-        if is_block || intrinsic_leaf {
-            // Pull these out earlier to avoid borrowing issues
-            let aspect_ratio = style.aspect_ratio();
-            let margin = style.margin().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-            let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-            let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-            let padding_border_size = (padding + border).sum_axes();
-            let box_sizing_adjustment =
-                if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
-
-            let [mut style_size, mut min_size, mut max_size] = [preferred, minimum, maximum].map(|dimension| {
-                dimension
-                    .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment)
-            });
-            drop(style);
-
-            let stretch_width = if is_block && !preferred.width.is_content_sized() {
-                parent_size.width.maybe_sub(margin.horizontal_axis_sum())
-            } else {
-                None
-            };
-            if has_intrinsic {
-                let cross = Size {
-                    width: stretch_width.filter(|_| preferred.width.is_auto() && style_size.width.is_none()),
-                    height: None,
-                }
-                .maybe_clamp(min_size, max_size);
-                let sizes = [&mut style_size, &mut min_size, &mut max_size];
-                if intrinsic_leaf {
-                    common::resolve_shrink_to_fit_intrinsic_sizes(
-                        tree, root, parent_size, available_space, cross, sizes,
-                    );
-                } else {
-                    common::resolve_child_intrinsic_sizes(
-                        tree, root, parent_size, available_space, cross, sizes, Some(crate::AbsoluteAxis::Vertical),
-                    );
-                }
-            }
-
-            // If both min and max in a given axis are set and max <= min then this determines the size in that axis
-            let min_max_definite_size = min_size.zip_map(max_size, |min, max| match (min, max) {
-                (Some(min), Some(max)) if max <= min => Some(min),
-                _ => None,
-            });
-
-            // Block nodes automatically stretch fit their width to fit available space if available space is definite
-            known_dimensions = min_max_definite_size
-                .or(style_size.maybe_clamp(min_size, max_size))
-                .or(Size { width: stretch_width, height: None })
-                .maybe_max(padding_border_size);
-
-            if has_intrinsic {
-                known_dimensions = known_dimensions.maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
-                if !intrinsic_leaf {
-                    // The block container resolves its own height after layout of its children.
-                    known_dimensions.height = None;
-                } else {
-                    // A measured root has no parent to apply its intrinsic limits. Resolve
-                    // width first so its final measurement wraps at the clamped width.
-                    use crate::AbsoluteAxis::{Horizontal, Vertical};
-                    for axis in [Horizontal, Vertical] {
-                        if known_dimensions.get_abs(axis).is_none()
-                            && [minimum, maximum].iter().any(|s| s.get_abs(axis).is_content_sized())
-                        {
-                            let measured = tree.measure_child_size(
-                                root,
-                                known_dimensions,
-                                parent_size,
-                                available_space,
-                                SizingMode::ContentSize,
-                                axis,
-                                Line::FALSE,
-                            );
-                            let clamped = measured.maybe_clamp(min_size.get_abs(axis), max_size.get_abs(axis));
-                            known_dimensions =
-                                known_dimensions.with_abs(axis, Some(clamped.max(padding_border_size.get_abs(axis))));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Recursively compute node layout
-    let output = tree.perform_child_layout(
-        root,
-        known_dimensions,
-        available_space.into_options(),
-        available_space,
-        SizingMode::InherentSize,
-        Line::FALSE,
-    );
+    let parent_size = available_space.into_options();
     let style = tree.get_core_container_style(root);
-    let padding =
-        style.padding().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
-    let border =
-        style.border().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
-    let margin =
-        style.margin().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
+    let padding = style.padding().resolve_or_zero(parent_size.width, |v, b| tree.calc(v, b));
+    let border = style.border().resolve_or_zero(parent_size.width, |v, b| tree.calc(v, b));
+    let margin = style.margin().resolve_or_zero(parent_size.width, |v, b| tree.calc(v, b));
     let scrollbar_size = Size {
         width: if style.overflow().y == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
         height: if style.overflow().x == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
     };
-    let location = Point {
-        x: if style.direction().is_rtl() {
-            available_space.width.into_option().map_or(0.0, |available_width| available_width - output.size.width)
+    let is_rtl = style.direction().is_rtl();
+    let is_block = cfg!(feature = "block_layout") && style.is_block();
+    let preferred = style.size();
+    let minimum = style.min_size();
+    let maximum = style.max_size();
+    let intrinsic = |size: Size<crate::Dimension>| size.width.is_content_sized() | size.height.is_content_sized();
+    let has_intrinsic = intrinsic(preferred) | intrinsic(minimum) | intrinsic(maximum);
+    let mut known_dimensions = Size::NONE;
+    if is_block || (has_intrinsic && tree.child_count(root) == 0) {
+        let ratio = style.aspect_ratio();
+        let padding_border = (padding + border).sum_axes();
+        let content_box = style.box_sizing() == crate::BoxSizing::ContentBox;
+        let stretch = if is_block { parent_size.width.maybe_sub(margin.horizontal_axis_sum()) } else { None };
+        drop(style);
+        if !has_intrinsic && ratio.is_none() {
+            // Without a ratio or intrinsic keywords the axes resolve independently.
+            let resolve_axis = |axis: crate::AbsoluteAxis, stretch: Option<f32>| {
+                let basis = parent_size.get_abs(axis);
+                let floor = padding_border.get_abs(axis);
+                let adjustment = if content_box { floor } else { 0.0 };
+                let preferred = preferred.get_abs(axis);
+                let min = minimum.get_abs(axis);
+                let max = maximum.get_abs(axis);
+                if preferred.is_auto() && (min.is_auto() || max.is_auto()) {
+                    return stretch.maybe_max(floor);
+                }
+                let resolve =
+                    |d: crate::Dimension| d.maybe_resolve(basis, |v, b| tree.calc(v, b)).maybe_add(adjustment);
+                let min = resolve(min);
+                let max = resolve(max);
+                let used = match (min, max) {
+                    (Some(min), Some(max)) if max <= min => Some(min),
+                    _ => resolve(preferred).maybe_clamp(min, max).or(stretch),
+                };
+                used.maybe_max(floor)
+            };
+            known_dimensions = Size {
+                width: resolve_axis(crate::AbsoluteAxis::Horizontal, stretch),
+                height: resolve_axis(crate::AbsoluteAxis::Vertical, None),
+            };
         } else {
-            0.0
-        },
+            known_dimensions = coupled_root_dimensions(
+                tree,
+                root,
+                available_space,
+                [preferred, minimum, maximum],
+                ratio,
+                content_box,
+                stretch,
+                padding_border,
+                has_intrinsic,
+            );
+        }
+    } else {
+        drop(style);
+    }
+
+    let output = tree.perform_child_layout(
+        root,
+        known_dimensions,
+        parent_size,
+        available_space,
+        SizingMode::InherentSize,
+        Line::FALSE,
+    );
+    let location = Point {
+        x: if is_rtl { parent_size.width.map_or(0.0, |width| width - output.size.width) } else { 0.0 },
         y: 0.0,
     };
-    drop(style);
 
     tree.set_unrounded_layout(
         root,
@@ -207,6 +156,88 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
             margin,
         },
     );
+}
+
+/// Resolve a block root's definite style sizes, then stretch an auto width into the viewport.
+#[inline]
+fn root_dimensions(
+    size: Size<Option<f32>>,
+    min: Size<Option<f32>>,
+    max: Size<Option<f32>>,
+    stretch: Option<f32>,
+) -> Size<Option<f32>> {
+    let constrained = min.zip_map(max, |min, max| match (min, max) {
+        (Some(min), Some(max)) if max <= min => Some(min),
+        _ => None,
+    });
+    constrained.or(size.maybe_clamp(min, max)).or(Size { width: stretch, height: None })
+}
+
+/// Resolve sizing axes coupled by an aspect ratio or by an intrinsic content measurement.
+#[allow(clippy::too_many_arguments)]
+fn coupled_root_dimensions(
+    tree: &mut impl LayoutPartialTree,
+    root: NodeId,
+    available: Size<AvailableSpace>,
+    styles: [Size<crate::Dimension>; 3],
+    ratio: Option<f32>,
+    content_box: bool,
+    stretch: Option<f32>,
+    padding_border: Size<f32>,
+    has_intrinsic: bool,
+) -> Size<Option<f32>> {
+    use crate::AbsoluteAxis::{Horizontal, Vertical};
+    let parent = available.into_options();
+    let adjustment = if content_box { padding_border } else { Size::ZERO };
+    let [mut size, mut min, mut max] = styles.map(|dimension| {
+        dimension.maybe_resolve(parent, |v, b| tree.calc(v, b)).maybe_apply_aspect_ratio(ratio).maybe_add(adjustment)
+    });
+    if !has_intrinsic {
+        return root_dimensions(size, min, max, stretch).maybe_max(padding_border);
+    }
+
+    let [preferred, minimum, maximum] = styles;
+    let stretch = stretch.filter(|_| !preferred.width.is_content_sized());
+    let cross = Size { width: stretch.filter(|_| preferred.width.is_auto() && size.width.is_none()), height: None }
+        .maybe_clamp(min, max);
+    let leaf = tree.child_count(root) == 0;
+    if leaf {
+        common::resolve_shrink_to_fit_intrinsic_sizes(
+            tree,
+            root,
+            parent,
+            available,
+            cross,
+            [&mut size, &mut min, &mut max],
+        );
+    } else {
+        common::resolve_child_intrinsic_sizes(
+            tree,
+            root,
+            parent,
+            available,
+            cross,
+            [&mut size, &mut min, &mut max],
+            Some(Vertical),
+        );
+    }
+
+    let mut known = root_dimensions(size, min, max, stretch).maybe_clamp(min, max).maybe_max(padding_border);
+    if !leaf {
+        // A block container resolves its height after laying out its children.
+        known.height = None;
+        return known;
+    }
+
+    for axis in [Horizontal, Vertical] {
+        if known.get_abs(axis).is_none() && [minimum, maximum].iter().any(|s| s.get_abs(axis).is_content_sized()) {
+            let measured =
+                tree.measure_child_size(root, known, parent, available, SizingMode::ContentSize, axis, Line::FALSE);
+            let clamped = measured.maybe_clamp(min.get_abs(axis), max.get_abs(axis));
+            known = known.with_abs(axis, Some(clamped.max(padding_border.get_abs(axis))));
+        }
+    }
+    known
 }
 
 /// Attempts to find a cached layout for the specified node and layout inputs.

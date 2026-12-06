@@ -328,7 +328,14 @@ impl CompactLength {
         Self(CompactLengthInner::from_val(limit, Self::FIT_CONTENT_PERCENT_TAG))
     }
 
-    /// Get the primary tag
+    /// The low three bits distinguish lengths, percentages, calc handles, auto and content sizes.
+    /// All content sizes share a primary tag and use higher bits for the specific keyword.
+    #[inline(always)]
+    pub(crate) fn primary_tag(self) -> usize {
+        self.tag() & 0b111
+    }
+
+    /// Get the full tag, including the specific content size.
     #[inline(always)]
     pub fn tag(self) -> usize {
         self.0.tag()

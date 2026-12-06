@@ -1,6 +1,29 @@
 use gummy::prelude::*;
 
 #[test]
+fn max_content_column_preserves_flex_basis_with_negative_margin() {
+    let mut tree = GummyTree::<()>::new();
+    let item = tree
+        .new_leaf_with_context(
+            Style { flex_grow: 1.0, margin: Rect { top: length(-10.0_f32), ..zero() }, ..Style::default() },
+            (),
+        )
+        .unwrap();
+    let column = tree
+        .new_with_children(
+            Style { display: Display::Flex, flex_direction: FlexDirection::Column, ..Style::default() },
+            &[item],
+        )
+        .unwrap();
+    tree.compute_layout_with_measure(column, Size::MAX_CONTENT, |_, _, _, _, _| Size { width: 15.0, height: 40.0 })
+        .unwrap();
+
+    // The negative margin leaves 10px of growable space after the 40px base determines the column height.
+    assert_eq!(tree.layout(column).unwrap().size.height, 40.0);
+    assert_eq!(tree.layout(item).unwrap().size.height, 50.0);
+}
+
+#[test]
 fn intrinsic_flex_basis_transfers_only_a_definite_stretched_cross_size() {
     for keyword in [Dimension::min_content(), Dimension::max_content(), Dimension::fit_content()] {
         for (width, basis) in [(auto(), keyword), (keyword, auto())] {

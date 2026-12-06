@@ -312,13 +312,27 @@ where
         //   - Else call the passed closure (below) to compute the result
         //
         // If there was no cache match and a new result needs to be computed then that result will be added to the cache
-        let has_children = self.child_count(node_id) > 0;
         let mut inputs = inputs;
-        if !has_children && inputs.sizing_mode == crate::SizingMode::ContentSize {
-            // Leaf content measurement returns both axes; its padding and border
-            // percentages depend only on the parent's width.
-            inputs.axis = crate::RequestedAxis::Both;
-            inputs.parent_size.height = None;
+        if inputs.sizing_mode == crate::SizingMode::ContentSize {
+            if self.child_count(node_id) == 0 {
+                // Leaf content measurement returns both axes. Its percentage edges use the parent's width.
+                inputs.axis = crate::RequestedAxis::Both;
+                inputs.parent_size.height = None;
+            } else if inputs.parent_size.height.is_some() {
+                #[cfg(feature = "flexbox")]
+                {
+                    let style = &self.gummy.nodes[node_id.into()].style;
+                    // With auto height and limits, a flex container has no vertical size to resolve
+                    // against its parent. Its children still receive the container's own inner size.
+                    if style.display == Display::Flex
+                        && style.size.height.is_auto()
+                        && style.min_size.height.is_auto()
+                        && style.max_size.height.is_auto()
+                    {
+                        inputs.parent_size.height = None;
+                    }
+                }
+            }
         }
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             #[cfg(test)]
@@ -326,6 +340,7 @@ where
                 tree.gummy.layout_computations += 1;
             }
             let display_mode = tree.gummy.nodes[node_id.into()].style.display;
+            let has_children = tree.child_count(node_id) > 0;
 
             debug_log!(display_mode);
             debug_log_node!(inputs);
@@ -1021,6 +1036,43 @@ mod tests {
         assert_eq!(tree.layout(node).unwrap().size, Size { width: 10.0, height: 10.0 });
         // Counting leaf callbacks alone misses repeated layouts of the enclosing flex containers.
         assert!(tree.layout_computations < 2_000, "{} uncached layouts", tree.layout_computations);
+    }
+
+    #[cfg(feature = "flexbox")]
+    #[test]
+    fn flex_content_measurements_reuse_only_independent_parent_heights() {
+        let mut tree = GummyTree::<()>::new();
+        let child = tree.new_leaf(Style { size: length(10.0), ..Style::default() }).unwrap();
+        let root = tree.new_with_children(Style { display: Display::Flex, ..Style::default() }, &[child]).unwrap();
+        let measure = |tree: &mut GummyTree<()>, parent_height| {
+            tree.as_layout_tree()
+                .compute_child_layout(
+                    root,
+                    LayoutInput {
+                        run_mode: RunMode::ComputeSize,
+                        sizing_mode: crate::SizingMode::ContentSize,
+                        axis: crate::RequestedAxis::Vertical,
+                        parent_size: Size { width: None, height: Some(parent_height) },
+                        available_space: Size {
+                            width: AvailableSpace::MaxContent,
+                            height: AvailableSpace::Definite(300.0),
+                        },
+                        ..LayoutInput::HIDDEN
+                    },
+                )
+                .size
+                .height
+        };
+        assert_eq!(measure(&mut tree, 100.0), 10.0);
+        let computations = tree.layout_computations;
+        assert_eq!(measure(&mut tree, 200.0), 10.0);
+        assert_eq!(tree.layout_computations, computations);
+
+        let limit = Size { width: Dimension::auto(), height: Dimension::percent(0.5) };
+        tree.set_style(root, Style { display: Display::Flex, min_size: limit, max_size: limit, ..Style::default() })
+            .unwrap();
+        assert_eq!(measure(&mut tree, 100.0), 50.0);
+        assert_eq!(measure(&mut tree, 200.0), 100.0);
     }
 
     #[test]

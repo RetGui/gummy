@@ -72,6 +72,10 @@ pub(in super::super) struct GridItem {
     pub min_size: Size<Dimension>,
     /// The item's max_size style
     pub max_size: Size<Dimension>,
+    /// Both preferred dimensions directly determine the border box, regardless of the grid area.
+    has_fixed_border_box: bool,
+    /// All preferred and limiting sizes are auto and there is no preferred aspect ratio.
+    has_auto_sizes: bool,
     /// The item's aspect_ratio style
     pub aspect_ratio: Option<f32>,
     /// The item's padding style
@@ -133,6 +137,19 @@ impl GridItem {
         parent_justify_items: JustifyItems,
         source_order: u16,
     ) -> Self {
+        let size = style.size();
+        let min_size = style.min_size();
+        let max_size = style.max_size();
+        let aspect_ratio = style.aspect_ratio();
+        let padding = style.padding();
+        let border = style.border();
+        let has_auto_bounds = aspect_ratio.is_none() && min_size == Size::auto() && max_size == Size::auto();
+        let has_auto_sizes = has_auto_bounds && size == Size::auto();
+        let has_fixed_border_box = size.width.into_option().is_some_and(|n| n >= 0.0)
+            && size.height.into_option().is_some_and(|n| n >= 0.0)
+            && has_auto_bounds
+            && padding == Rect::zero()
+            && border == Rect::zero();
         GridItem {
             node,
             source_order,
@@ -141,12 +158,14 @@ impl GridItem {
             is_compressible_replaced: style.is_compressible_replaced(),
             overflow: style.overflow(),
             box_sizing: style.box_sizing(),
-            size: style.size(),
-            min_size: style.min_size(),
-            max_size: style.max_size(),
-            aspect_ratio: style.aspect_ratio(),
-            padding: style.padding(),
-            border: style.border(),
+            size,
+            min_size,
+            max_size,
+            has_fixed_border_box,
+            has_auto_sizes,
+            aspect_ratio,
+            padding,
+            border,
             margin: style.margin(),
             align_self: resolve_grid_item_alignment_for_sizing(style.align_self(), parent_align_items),
             justify_self: resolve_grid_justify_item_alignment_for_sizing(style.justify_self(), parent_justify_items),
@@ -276,6 +295,9 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         available_space: Size<AvailableSpace>,
     ) -> [Size<Option<f32>>; 3] {
+        if self.has_auto_sizes {
+            return [Size::NONE; 3];
+        }
         let aspect_ratio = self.aspect_ratio;
         // CSS resolves percentage padding and border against the inline size of the containing
         // block. For a grid item under intrinsic measurement, that inline-size basis is the grid
@@ -477,6 +499,9 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
     ) -> f32 {
+        if self.has_fixed_border_box {
+            return self.size.get(axis).value();
+        }
         let available = available_space.map(|size| size.map_or(AvailableSpace::MinContent, AvailableSpace::Definite));
         let [known_dimensions, min, max] = self.dimensions_for_contribution(tree, grid_area_size, available);
         // The child sees the grid area as its containing block during intrinsic measurement, so
@@ -489,7 +514,7 @@ impl GridItem {
             known_dimensions,
             grid_area_size,
             available,
-            SizingMode::InherentSize,
+            if self.has_auto_sizes { SizingMode::ContentSize } else { SizingMode::InherentSize },
             axis.as_abs_naive(),
             Line::FALSE,
         )
@@ -520,6 +545,9 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
     ) -> f32 {
+        if self.has_fixed_border_box {
+            return self.size.get(axis).value();
+        }
         let available = available_space.map(|size| size.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite));
         let [known_dimensions, min, max] = self.dimensions_for_contribution(tree, grid_area_size, available);
         // See the min-content path above. Max-content measurement uses the same containing-block
@@ -530,7 +558,7 @@ impl GridItem {
             known_dimensions,
             grid_area_size,
             available,
-            SizingMode::InherentSize,
+            if self.has_auto_sizes { SizingMode::ContentSize } else { SizingMode::InherentSize },
             axis.as_abs_naive(),
             Line::FALSE,
         )
@@ -569,6 +597,13 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
     ) -> f32 {
+        // The argument to fit-content() does not clamp the contribution as a fixed track maximum does.
+        let limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
+            tree.resolve_calc_value(val, basis)
+        });
+        if self.has_fixed_border_box {
+            return self.size.get(axis).value().maybe_min(limit);
+        }
         let available = grid_area_size
             .with(axis, None)
             .map(|size| size.map_or(AvailableSpace::MinContent, AvailableSpace::Definite));
@@ -622,11 +657,6 @@ impl GridItem {
             });
 
         // In all cases, the size suggestion is additionally clamped by the maximum size in the affected axis, if it’s definite.
-        // Note: The argument to fit-content() does not clamp the content-based minimum size in the same way as a fixed max track
-        // sizing function.
-        let limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
-            tree.resolve_calc_value(val, basis)
-        });
         size.maybe_clamp(minimum.get(axis), maximum.get(axis)).maybe_min(limit)
     }
 
