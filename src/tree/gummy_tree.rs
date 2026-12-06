@@ -167,6 +167,10 @@ pub struct GummyTree<NodeContext = ()> {
 
     /// Layout mode configuration
     config: GummyConfig,
+
+    /// Count layout computations on cache misses, including intermediate container measurements.
+    #[cfg(test)]
+    layout_computations: usize,
 }
 
 impl Default for GummyTree {
@@ -317,6 +321,10 @@ where
             inputs.parent_size.height = None;
         }
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            #[cfg(test)]
+            {
+                tree.gummy.layout_computations += 1;
+            }
             let display_mode = tree.gummy.nodes[node_id.into()].style.display;
 
             debug_log!(display_mode);
@@ -586,6 +594,8 @@ impl<NodeContext> GummyTree<NodeContext> {
             parents: SlotMap::with_capacity(capacity),
             node_context_data: SecondaryMap::with_capacity(capacity),
             config: GummyConfig::default(),
+            #[cfg(test)]
+            layout_computations: 0,
         }
     }
 
@@ -994,6 +1004,23 @@ mod tests {
         _style: &Style,
     ) -> Size<f32> {
         known_dimensions.unwrap_or(node_context.cloned().unwrap_or(Size::ZERO))
+    }
+
+    #[cfg(feature = "flexbox")]
+    #[test]
+    fn nested_fit_content_flex_containers_reuse_measurements() {
+        let mut tree = GummyTree::<()>::new();
+        let size = Size { width: Dimension::length(10.0), height: Dimension::length(10.0) };
+        let mut node = tree.new_leaf(Style { size, ..Style::default() }).unwrap();
+        let size = Size { width: Dimension::fit_content(), height: Dimension::fit_content() };
+        for _ in 0..16 {
+            node = tree.new_with_children(Style { display: Display::Flex, size, ..Style::default() }, &[node]).unwrap();
+        }
+        let available = Size { width: AvailableSpace::Definite(800.0), height: AvailableSpace::Definite(600.0) };
+        tree.compute_layout(node, available).unwrap();
+        assert_eq!(tree.layout(node).unwrap().size, Size { width: 10.0, height: 10.0 });
+        // Counting leaf callbacks alone misses repeated layouts of the enclosing flex containers.
+        assert!(tree.layout_computations < 2_000, "{} uncached layouts", tree.layout_computations);
     }
 
     #[test]

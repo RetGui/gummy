@@ -296,7 +296,7 @@ impl CompactLength {
     ///    - `min_content` is the [min-content](Self::min_content) size
     ///    - `max_content` is the [max-content](Self::max_content) size
     #[inline(always)]
-    pub const fn fit_content() -> Self {
+    pub(crate) const fn fit_content_keyword() -> Self {
         Self(CompactLengthInner::from_tag(Self::FIT_CONTENT_TAG))
     }
 

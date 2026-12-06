@@ -527,6 +527,7 @@ fn compute_inner(
         && inputs.sizing_mode == SizingMode::ContentSize
         && AbsoluteAxis::try_from(inputs.axis).is_ok_and(|axis| {
             [style.size(), style.min_size(), style.max_size()].iter().any(|size| size.get_abs(axis).is_content_sized())
+                || (axis == AbsoluteAxis::Vertical && style.size().width.is_content_sized())
         });
     let known_dimensions = if measuring_intrinsic_size {
         known_dimensions
@@ -1649,14 +1650,13 @@ fn perform_absolute_layout_on_absolute_children(
             .map(|(left, right)| (area_width.maybe_sub(margin.left).maybe_sub(margin.right) - left - right).max(0.0));
         if item.intrinsic_axes.width || item.intrinsic_axes.height {
             let wrap_width = inset_width.filter(|_| !replaced && auto_width && style_size.width.is_none());
-            resolve_child_intrinsic_sizes(
+            super::common::resolve_shrink_to_fit_intrinsic_sizes(
                 tree,
                 item.node_id,
                 area_size.map(Some),
                 (area_size - resolved_inset.map(Option::unwrap_or_default).sum_axes()).map(AvailableSpace::Definite),
                 Size { width: wrap_width, height: None },
                 [&mut style_size, &mut min_size, &mut max_size],
-                None,
             );
         }
         let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);

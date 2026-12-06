@@ -85,7 +85,6 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let LayoutInput { known_dimensions, parent_size, available_space, run_mode, .. } = inputs;
 
     let style = tree.get_grid_container_style(node);
-    let direction = style.direction();
 
     // 1. Compute "available grid space"
     // https://www.w3.org/TR/css-grid-1/#available-grid-space
@@ -97,25 +96,36 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let preferred_size = if inputs.sizing_mode == SizingMode::InherentSize {
-        style
-            .size()
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(style.aspect_ratio())
+    let sizes = [style.size(), style.min_size(), style.max_size()];
+    let [mut preferred_size, mut min_size, mut max_size] = sizes.map(|size| {
+        size.maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+            .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment)
+    });
+    let has_intrinsic = sizes.iter().any(|size| size.width.is_content_sized() || size.height.is_content_sized());
+    drop(style);
+    if inputs.sizing_mode == SizingMode::InherentSize {
+        if has_intrinsic {
+            super::common::resolve_shrink_to_fit_intrinsic_sizes(
+                tree,
+                node,
+                parent_size,
+                available_space,
+                known_dimensions,
+                [&mut preferred_size, &mut min_size, &mut max_size],
+            );
+        }
     } else {
-        Size::NONE
-    };
+        preferred_size = Size::NONE;
+        if let Ok(axis) = AbsoluteAxis::try_from(inputs.axis) {
+            if !available_space.get_abs(axis).is_definite() {
+                min_size = min_size.with_abs(axis, None);
+                max_size = max_size.with_abs(axis, None);
+            }
+        }
+    }
+    let style = tree.get_grid_container_style(node);
+    let direction = style.direction();
 
     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
     // However, the axis are switched (transposed) because a node that scrolls vertically needs

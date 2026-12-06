@@ -315,7 +315,7 @@ impl Dimension {
     ///    - `max_content` is the [max-content](Self::max_content) size
     #[inline(always)]
     pub const fn fit_content() -> Self {
-        Self(CompactLength::fit_content())
+        Self(CompactLength::fit_content_keyword())
     }
 
     /// The constraint a sizing keyword uses to measure its contents.

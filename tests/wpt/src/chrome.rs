@@ -158,18 +158,18 @@ impl ChromeReferenceRenderer {
         let lock_error = |_| anyhow!("Chrome worker pool lock was poisoned");
         let idle = self.sessions.lock().map_err(lock_error)?;
         let mut idle = self.session_available.wait_while(idle, |idle| idle.is_empty()).map_err(lock_error)?;
-        let session = idle.pop().expect("a Chrome worker is available");
+        let mut session = idle.pop().expect("a Chrome worker is available");
         drop(idle);
 
         // A reference might have been captured while this worker was waiting for a session.
-        let result = self.capture_if_uncached(&session, url, path);
+        let result = self.capture_if_uncached(&mut session, url, path);
 
         self.sessions.lock().map_err(lock_error)?.push(session);
         self.session_available.notify_one();
         result
     }
 
-    fn capture_if_uncached(&self, session: &ChromeSession, url: Url, path: &Path) -> Result<Arc<[u8]>> {
+    fn capture_if_uncached(&self, session: &mut ChromeSession, url: Url, path: &Path) -> Result<Arc<[u8]>> {
         if let Some(png) = self.cached_screenshot(&url)? {
             return Ok(png);
         }
@@ -196,25 +196,41 @@ struct ChromeSession {
 impl ChromeSession {
     fn start(browser_font: bool) -> Result<Self> {
         let runtime = Builder::new_current_thread().enable_all().build().context("failed to create Tokio runtime")?;
-        let client = runtime.block_on(connect_to_chrome(browser_font)).context("failed to start ChromeDriver")?;
-        if let Err(error) = runtime.block_on(configure_viewport(&client)) {
-            let _ = runtime.block_on(client.quit());
-            return Err(error).context("failed to configure Chrome's reference-test viewport");
-        }
+        let client = runtime.block_on(connect_to_chrome(browser_font))?;
         Ok(Self { client: Some(client), runtime })
     }
 
-    fn screenshot(&self, url: &Url, browser_font: bool) -> Result<Vec<u8>> {
-        let client = self.client.as_ref().ok_or_else(|| anyhow!("Chrome reference session is closed"))?;
-        self.runtime.block_on(capture_reference(client, url.as_str(), browser_font))
+    fn screenshot(&mut self, url: &Url, browser_font: bool) -> Result<Vec<u8>> {
+        let first_error = match self.capture_once(url, browser_font) {
+            Ok(png) => return Ok(png),
+            Err(error) => error,
+        };
+        self.capture_once(url, browser_font)
+            .with_context(|| format!("Chrome capture failed ({first_error:#}); retry with a fresh session also failed"))
+    }
+
+    fn capture_once(&mut self, url: &Url, browser_font: bool) -> Result<Vec<u8>> {
+        let client = match &mut self.client {
+            Some(client) => client,
+            empty => empty.insert(self.runtime.block_on(connect_to_chrome(browser_font))?),
+        };
+        let result = self.runtime.block_on(capture_reference(client, url.as_str(), browser_font));
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    fn close(&mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = self.runtime.block_on(client.quit());
+        }
     }
 }
 
 impl Drop for ChromeSession {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            let _ = self.runtime.block_on(client.quit());
-        }
+        self.close();
     }
 }
 
@@ -266,10 +282,16 @@ async fn connect_to_chrome(browser_font: bool) -> Result<WebDriver> {
     if !browser_font {
         capabilities.add_arg("--enable-blink-features=NoFontAntialiasing")?;
     }
-    Ok(WebDriver::managed(capabilities)
+    let client = WebDriver::managed(capabilities)
         .driver_binary(BrowserKind::Chrome, "chromedriver")
         .ready_timeout(Duration::from_secs(10))
-        .await?)
+        .await
+        .context("failed to start ChromeDriver")?;
+    if let Err(error) = configure_viewport(&client).await {
+        let _ = client.quit().await;
+        return Err(error).context("failed to configure Chrome's reference-test viewport");
+    }
+    Ok(client)
 }
 
 async fn configure_viewport(client: &WebDriver) -> Result<()> {
@@ -575,6 +597,18 @@ fn mime_type(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Chrome and ChromeDriver"]
+    fn recovers_a_lost_chrome_session_during_reference_capture() -> Result<()> {
+        let mut session = ChromeSession::start(true)?;
+        session.runtime.block_on(session.client.as_ref().unwrap().close_window())?;
+        let url = Url::parse("data:text/html,<body style='background:green'>")?;
+        let png = session.screenshot(&url, true)?;
+        let rgba = screenshot_rgba(&png, Path::new("green reference"))?;
+        assert_eq!(&rgba[..4], &[0, 128, 0, 255]);
+        Ok(())
+    }
 
     #[test]
     fn reference_cache_reuses_recent_screenshots_and_evicts_oldest() {

@@ -2,13 +2,16 @@
 
 #![allow(clippy::unusual_byte_groupings)]
 
+use core::num::NonZeroU64;
+
+use crate::RequestedAxis;
 use crate::geometry::Size;
 use crate::style::AvailableSpace;
 use crate::tree::{LayoutInput, LayoutOutput, RunMode, SizingMode};
-use crate::RequestedAxis;
 
-/// The number of cache entries for each node in the tree
-const CACHE_SIZE: usize = 9;
+/// Nine preferred slots for known dimensions and space constraints, with three spare
+/// slots for measurements of the same box under different axis and sizing modes.
+const CACHE_SIZE: usize = 12;
 
 // Manually written-out results of float to u32 bit casts because
 // `f32::to_bits` is not yet const at our MSRV.
@@ -125,12 +128,38 @@ impl From<&LayoutInput> for CacheKey {
     }
 }
 
+/// A content probe depends on both parent dimensions and its requested axis. A styled
+/// measurement uses only the parent width. Store the latter with both axis bits clear,
+/// a pattern that cannot occur for a content probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+struct MeasureKey {
+    /// Known dimensions and available space, encoded as in the full layout key.
+    kd_available_space: u64,
+    /// Packed parent dimensions and axis bits. The nonzero encoding keeps an empty
+    /// measurement slot the same size as an occupied one.
+    parent_size: NonZeroU64,
+}
+
+impl From<CacheKey> for MeasureKey {
+    fn from(key: CacheKey) -> Self {
+        let parent_size = match key.sizing_mode {
+            SizingMode::ContentSize => key.parent_size,
+            SizingMode::InherentSize => key.x_axis_parent_size() | 1,
+        };
+        Self {
+            kd_available_space: key.kd_available_space,
+            parent_size: NonZeroU64::new(parent_size).expect("the axis bits or the low bit are set"),
+        }
+    }
+}
+
 /// Cached intermediate layout results
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
-pub(crate) struct CacheEntry<T> {
+struct CacheEntry<K, T> {
     /// The key for the cache entry
-    key: CacheKey,
+    key: K,
     /// The cached size and baselines of the item
     content: T,
 }
@@ -140,9 +169,11 @@ pub(crate) struct CacheEntry<T> {
 #[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Cache {
     /// The cache entry for the node's final layout
-    final_layout_entry: Option<CacheEntry<LayoutOutput>>,
+    final_layout_entry: Option<CacheEntry<CacheKey, LayoutOutput>>,
     /// The cache entries for the node's preliminary size measurements
-    measure_entries: [Option<CacheEntry<Size<f32>>>; CACHE_SIZE],
+    measure_entries: [Option<CacheEntry<MeasureKey, Size<f32>>>; CACHE_SIZE],
+    /// Slot to replace when the measurement cache fills up.
+    next_measure_entry: u8,
     /// Tracks if all cache entries are empty
     is_empty: bool,
 }
@@ -156,7 +187,7 @@ impl Default for Cache {
 impl Cache {
     /// Create a new empty cache
     pub const fn new() -> Self {
-        Self { final_layout_entry: None, measure_entries: [None; CACHE_SIZE], is_empty: true }
+        Self { final_layout_entry: None, measure_entries: [None; CACHE_SIZE], next_measure_entry: 0, is_empty: true }
     }
 
     /// Return the cache slot to cache the current computed result in
@@ -230,23 +261,12 @@ impl Cache {
         match input.run_mode {
             RunMode::PerformLayout => self.final_layout_entry.filter(|entry| entry.key == key).map(|e| e.content),
             RunMode::ComputeSize => {
-                for entry in self.measure_entries.iter().flatten() {
-                    // A content probe can return just one axis, and a percentage-height
-                    // descendant can affect its intrinsic width through an aspect ratio.
-                    let matches = match key.sizing_mode {
-                        SizingMode::ContentSize => entry.key == key,
-                        SizingMode::InherentSize => {
-                            entry.key.sizing_mode == key.sizing_mode
-                                && entry.key.kd_available_space == key.kd_available_space
-                                && entry.key.x_axis_parent_size() == key.x_axis_parent_size()
-                        }
-                    };
-                    if matches {
-                        return Some(LayoutOutput::from_outer_size(entry.content));
-                    }
-                }
-
-                None
+                let key = MeasureKey::from(key);
+                self.measure_entries
+                    .iter()
+                    .flatten()
+                    .find(|entry| entry.key == key)
+                    .map(|entry| LayoutOutput::from_outer_size(entry.content))
             }
             RunMode::PerformHiddenLayout => None,
         }
@@ -262,13 +282,20 @@ impl Cache {
             }
             RunMode::ComputeSize => {
                 self.is_empty = false;
+                let key = MeasureKey::from(key);
                 let cache_slot = Self::compute_cache_slot(input.known_dimensions, input.available_space);
-                // Different axes can need the same slot. Keep both measurements when
-                // another slot is free, so nested flex layouts can reuse each pass.
+                // Keep colliding probes in free slots. Once full, rotate eviction across
+                // the cache so consecutive intrinsic probes cannot evict each other.
                 let cache_slot = if self.measure_entries[cache_slot].is_some_and(|e| e.key != key) {
-                    self.measure_entries.iter().position(|entry| entry.is_some_and(|e| e.key == key))
+                    self.measure_entries
+                        .iter()
+                        .position(|entry| entry.is_some_and(|e| e.key == key))
                         .or_else(|| self.measure_entries.iter().position(Option::is_none))
-                        .unwrap_or(cache_slot)
+                        .unwrap_or_else(|| {
+                            let slot = self.next_measure_entry;
+                            self.next_measure_entry = (slot + 1) % CACHE_SIZE as u8;
+                            usize::from(slot)
+                        })
                 } else {
                     cache_slot
                 };
@@ -286,6 +313,7 @@ impl Cache {
         self.is_empty = true;
         self.final_layout_entry = None;
         self.measure_entries = [None; CACHE_SIZE];
+        self.next_measure_entry = 0;
         ClearState::Cleared
     }
 

@@ -970,7 +970,7 @@ fn run_reftest_and_save(
                 references.push(ReferenceReport {
                     relation: reference.relation,
                     status: TestStatus::Error,
-                    reason: format!("Chrome reference screenshot: {error}"),
+                    reason: format!("Chrome reference screenshot: {error:#}"),
                     difference: None,
                     fuzzy: Some(fuzzy),
                     reference_image: None,
@@ -1814,6 +1814,11 @@ pub fn append_declarations(
 }
 
 pub fn append_declaration(declarations: &mut Vec<Declaration>, property: &Property<'_>, important: bool) -> Result<()> {
+    if let Property::Unparsed(unparsed) = property
+        && let Some(longhands) = parse::intrinsic_flex_longhands(unparsed)
+    {
+        return append_declarations(declarations, &longhands, important);
+    }
     let property_id = property.property_id();
     if let Some(longhand_ids) = property_id.longhands() {
         let mut expanded = Vec::with_capacity(longhand_ids.len());

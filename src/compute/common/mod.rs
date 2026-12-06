@@ -59,7 +59,9 @@ pub(crate) fn resolve_intrinsic_sizes<T: LayoutPartialTree>(
     } else {
         Size::NONE
     };
-    let automatic_minimum = Size::from(style.overflow()).map(|v| !style.replaced() && !v.is_scroll_container());
+    let automatic_minimum = style.min_size().zip_map(Size::from(style.overflow()), |minimum, overflow| {
+        minimum.is_auto() && !style.replaced() && !overflow.is_scroll_container()
+    });
     drop(style);
     let transfer = |border_box: Size<Option<f32>>| {
         border_box.maybe_sub(adjustment).maybe_max(Size::ZERO).maybe_apply_aspect_ratio(ratio).maybe_add(adjustment)
@@ -85,7 +87,7 @@ pub(crate) fn resolve_intrinsic_sizes<T: LayoutPartialTree>(
                 // A definite opposite size transfers through the ratio. A non-replaced,
                 // non-scrollable box can still grow to its automatic content minimum.
                 // https://www.w3.org/TR/css-sizing-4/#aspect-ratio-minimum
-                if automatic_minimum.get_abs(axis) && minimum.get_abs(axis).is_auto() {
+                if automatic_minimum.get_abs(axis) {
                     transferred.max(content(AvailableSpace::MinContent))
                 } else {
                     transferred
@@ -104,11 +106,64 @@ pub(crate) fn resolve_intrinsic_sizes<T: LayoutPartialTree>(
     }
     if ratio.is_some() && (preferred.width.is_content_sized() || preferred.height.is_content_sized()) {
         // Only fill a missing dimension: a parent may already have assigned the other axis.
-        let dimensions = known.or(*size);
+        let dimensions = known.or(*size).maybe_clamp(*min_size, *max_size);
         if dimensions.width.is_none() != dimensions.height.is_none() {
-            *size = size.or(transfer(dimensions));
+            let mut derived = transfer(dimensions);
+            if dimensions.height.is_none() && automatic_minimum.height {
+                let content_height = measure(tree, AbsoluteAxis::Vertical, AvailableSpace::MinContent, dimensions);
+                derived.height = derived.height.maybe_max(content_height);
+            }
+            *size = size.or(derived);
         }
     }
+}
+
+/// Resolve a shrink-to-fit width and its intrinsic limits before measuring the wrapped height.
+pub(crate) fn resolve_shrink_to_fit_intrinsic_sizes(
+    tree: &mut impl LayoutPartialTree,
+    node: NodeId,
+    parent: Size<Option<f32>>,
+    available: Size<AvailableSpace>,
+    known: Size<Option<f32>>,
+    [size, min, max]: [&mut Size<Option<f32>>; 3],
+) {
+    let style = tree.get_core_container_style(node);
+    let [preferred, minimum, maximum] = [style.size(), style.min_size(), style.max_size()];
+    let needs_wrap_width = known.width.is_none()
+        && size.width.is_none()
+        && preferred.width.is_auto()
+        && (minimum.width.is_content_sized()
+            || maximum.width.is_content_sized()
+            || [preferred, minimum, maximum].iter().any(|s| s.height.is_content_sized()));
+    let margin = needs_wrap_width
+        .then(|| style.margin().resolve_or_zero(parent.width, |v, b| tree.calc(v, b)).horizontal_axis_sum());
+    drop(style);
+    if let Some(margin) = margin {
+        resolve_child_intrinsic_sizes(
+            tree,
+            node,
+            parent,
+            available,
+            known,
+            [size, min, max],
+            Some(AbsoluteAxis::Vertical),
+        );
+        let cross = known.or(*size).maybe_clamp(*min, *max);
+        let width = measure_content_size(available.width.maybe_sub(margin), |constraint| {
+            tree.measure_child_size(
+                node,
+                cross,
+                parent,
+                available.map_width(|_| constraint),
+                SizingMode::ContentSize,
+                AbsoluteAxis::Horizontal,
+                Line::FALSE,
+            )
+        });
+        size.width = Some(width.maybe_clamp(min.width, max.width));
+    }
+    let skip_axis = needs_wrap_width.then_some(AbsoluteAxis::Horizontal);
+    resolve_child_intrinsic_sizes(tree, node, parent, available, known, [size, min, max], skip_axis);
 }
 
 /// Measure the child's keyword-valued style sizes before the parent assigns its final size.

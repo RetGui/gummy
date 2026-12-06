@@ -106,15 +106,16 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
                     height: None,
                 }
                 .maybe_clamp(min_size, max_size);
-                common::resolve_child_intrinsic_sizes(
-                    tree,
-                    root,
-                    parent_size,
-                    available_space,
-                    cross,
-                    [&mut style_size, &mut min_size, &mut max_size],
-                    (!intrinsic_leaf).then_some(crate::AbsoluteAxis::Vertical),
-                );
+                let sizes = [&mut style_size, &mut min_size, &mut max_size];
+                if intrinsic_leaf {
+                    common::resolve_shrink_to_fit_intrinsic_sizes(
+                        tree, root, parent_size, available_space, cross, sizes,
+                    );
+                } else {
+                    common::resolve_child_intrinsic_sizes(
+                        tree, root, parent_size, available_space, cross, sizes, Some(crate::AbsoluteAxis::Vertical),
+                    );
+                }
             }
 
             // If both min and max in a given axis are set and max <= min then this determines the size in that axis
