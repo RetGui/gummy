@@ -72,6 +72,10 @@ pub(in super::super) struct GridItem {
     pub min_size: Size<Dimension>,
     /// The item's max_size style
     pub max_size: Size<Dimension>,
+    /// Both preferred dimensions directly determine the border box, regardless of the grid area.
+    has_fixed_border_box: bool,
+    /// All preferred and limiting sizes are auto and there is no preferred aspect ratio.
+    has_auto_sizes: bool,
     /// The item's aspect_ratio style
     pub aspect_ratio: Option<f32>,
     /// The item's padding style
@@ -133,6 +137,19 @@ impl GridItem {
         parent_justify_items: JustifyItems,
         source_order: u16,
     ) -> Self {
+        let size = style.size();
+        let min_size = style.min_size();
+        let max_size = style.max_size();
+        let aspect_ratio = style.aspect_ratio();
+        let padding = style.padding();
+        let border = style.border();
+        let has_auto_bounds = aspect_ratio.is_none() && min_size == Size::auto() && max_size == Size::auto();
+        let has_auto_sizes = has_auto_bounds && size == Size::auto();
+        let has_fixed_border_box = size.width.into_option().is_some_and(|n| n >= 0.0)
+            && size.height.into_option().is_some_and(|n| n >= 0.0)
+            && has_auto_bounds
+            && padding == Rect::zero()
+            && border == Rect::zero();
         GridItem {
             node,
             source_order,
@@ -141,12 +158,14 @@ impl GridItem {
             is_compressible_replaced: style.is_compressible_replaced(),
             overflow: style.overflow(),
             box_sizing: style.box_sizing(),
-            size: style.size(),
-            min_size: style.min_size(),
-            max_size: style.max_size(),
-            aspect_ratio: style.aspect_ratio(),
-            padding: style.padding(),
-            border: style.border(),
+            size,
+            min_size,
+            max_size,
+            has_fixed_border_box,
+            has_auto_sizes,
+            aspect_ratio,
+            padding,
+            border,
             margin: style.margin(),
             align_self: resolve_grid_item_alignment_for_sizing(style.align_self(), parent_align_items),
             justify_self: resolve_grid_justify_item_alignment_for_sizing(style.justify_self(), parent_justify_items),
@@ -269,16 +288,16 @@ impl GridItem {
         }
     }
 
-    /// Compute the known_dimensions to be passed to the child sizing functions
-    /// The key thing that is being done here is applying stretch alignment, which is necessary to
-    /// allow percentage sizes further down the tree to resolve properly in some cases
-    fn known_dimensions(
+    /// Resolve the item's own sizes under the track's intrinsic sizing constraint.
+    fn resolved_style_sizes(
         &self,
         tree: &mut impl LayoutPartialTree,
         grid_area_size: Size<Option<f32>>,
-    ) -> Size<Option<f32>> {
-        let margins = self.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree);
-
+        available_space: Size<AvailableSpace>,
+    ) -> [Size<Option<f32>>; 3] {
+        if self.has_auto_sizes {
+            return [Size::NONE; 3];
+        }
         let aspect_ratio = self.aspect_ratio;
         // CSS resolves percentage padding and border against the inline size of the containing
         // block. For a grid item under intrinsic measurement, that inline-size basis is the grid
@@ -291,22 +310,46 @@ impl GridItem {
         let padding_border_size = (padding + border).sum_axes();
         let box_sizing_adjustment =
             if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
-        let inherent_size = self
-            .size
-            .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
-        let min_size = self
-            .min_size
-            .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
-        let max_size = self
-            .max_size
-            .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment);
+        let styles = [self.size, self.min_size, self.max_size];
+        let [mut size, mut min, mut max] = styles.map(|s| {
+            s.maybe_resolve(grid_area_size, |v, b| tree.calc(v, b))
+                .maybe_apply_aspect_ratio(aspect_ratio)
+                .maybe_add(box_sizing_adjustment)
+        });
+        if styles.iter().any(|s| s.width.is_content_sized() || s.height.is_content_sized()) {
+            let stretch = self.size.width.is_auto()
+                && self.justify_self == JustifySelf::STRETCH
+                && !self.margin.left.is_auto()
+                && !self.margin.right.is_auto();
+            let width = if stretch {
+                grid_area_size
+                    .width
+                    .maybe_sub(self.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree).width)
+            } else {
+                None
+            };
+            crate::compute::common::resolve_shrink_to_fit_intrinsic_sizes(
+                tree,
+                self.node,
+                grid_area_size,
+                available_space,
+                Size { width, height: None },
+                [&mut size, &mut min, &mut max],
+            );
+        }
+        [size, min, max.maybe_max(padding_border_size)]
+    }
 
+    /// Apply stretch when computing a contribution so percentages on descendants can resolve.
+    fn dimensions_for_contribution(
+        &self,
+        tree: &mut impl LayoutPartialTree,
+        grid_area_size: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+    ) -> [Size<Option<f32>>; 3] {
+        let [inherent_size, min_size, max_size] = self.resolved_style_sizes(tree, grid_area_size, available_space);
+        let aspect_ratio = self.aspect_ratio;
+        let margins = self.margins_axis_sums_with_baseline_shims(grid_area_size.width, tree);
         let grid_area_minus_item_margins_size = grid_area_size.maybe_sub(margins);
 
         // If node is absolutely positioned and width is not set explicitly, then deduce it
@@ -344,7 +387,7 @@ impl GridItem {
         // Clamp size by min and max width/height
         let Size { width, height } = Size { width, height }.maybe_clamp(min_size, max_size);
 
-        Size { width, height }
+        [Size { width, height }, min_size, max_size]
     }
 
     /// Returns the grid area's size in the specified axis when every spanned track has a definite fixed size.
@@ -456,7 +499,11 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
     ) -> f32 {
-        let known_dimensions = self.known_dimensions(tree, grid_area_size);
+        if self.has_fixed_border_box {
+            return self.size.get(axis).value();
+        }
+        let available = available_space.map(|size| size.map_or(AvailableSpace::MinContent, AvailableSpace::Definite));
+        let [known_dimensions, min, max] = self.dimensions_for_contribution(tree, grid_area_size, available);
         // The child sees the grid area as its containing block during intrinsic measurement, so
         // percentage box properties resolve against the grid area when that size is definite.
         // Spec:
@@ -466,14 +513,12 @@ impl GridItem {
             self.node,
             known_dimensions,
             grid_area_size,
-            available_space.map(|opt| match opt {
-                Some(size) => AvailableSpace::Definite(size),
-                None => AvailableSpace::MinContent,
-            }),
-            SizingMode::InherentSize,
+            available,
+            if self.has_auto_sizes { SizingMode::ContentSize } else { SizingMode::InherentSize },
             axis.as_abs_naive(),
             Line::FALSE,
         )
+        .maybe_clamp(min.get(axis), max.get(axis))
     }
 
     /// Retrieve the item's min content contribution from the cache or compute it using the provided parameters
@@ -500,7 +545,11 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
     ) -> f32 {
-        let known_dimensions = self.known_dimensions(tree, grid_area_size);
+        if self.has_fixed_border_box {
+            return self.size.get(axis).value();
+        }
+        let available = available_space.map(|size| size.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite));
+        let [known_dimensions, min, max] = self.dimensions_for_contribution(tree, grid_area_size, available);
         // See the min-content path above. Max-content measurement uses the same containing-block
         // basis so percentage-dependent item geometry is measured from the grid area rather than
         // from the container.
@@ -508,14 +557,12 @@ impl GridItem {
             self.node,
             known_dimensions,
             grid_area_size,
-            available_space.map(|opt| match opt {
-                Some(size) => AvailableSpace::Definite(size),
-                None => AvailableSpace::MaxContent,
-            }),
-            SizingMode::InherentSize,
+            available,
+            if self.has_auto_sizes { SizingMode::ContentSize } else { SizingMode::InherentSize },
             axis.as_abs_naive(),
             Line::FALSE,
         )
+        .maybe_clamp(min.get(axis), max.get(axis))
     }
 
     /// Retrieve the item's max content contribution from the cache or compute it using the provided parameters
@@ -550,24 +597,20 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
     ) -> f32 {
-        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-        let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
-        let padding_border_size = (padding + border).sum_axes();
-        let box_sizing_adjustment =
-            if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
-        let size = self
-            .size
-            .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(self.aspect_ratio)
-            .maybe_add(box_sizing_adjustment)
+        // The argument to fit-content() does not clamp the contribution as a fixed track maximum does.
+        let limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
+            tree.resolve_calc_value(val, basis)
+        });
+        if self.has_fixed_border_box {
+            return self.size.get(axis).value().maybe_min(limit);
+        }
+        let available = grid_area_size
+            .with(axis, None)
+            .map(|size| size.map_or(AvailableSpace::MinContent, AvailableSpace::Definite));
+        let [preferred, minimum, maximum] = self.resolved_style_sizes(tree, grid_area_size, available);
+        let size = preferred
             .get(axis)
-            .or_else(|| {
-                self.min_size
-                    .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(self.aspect_ratio)
-                    .maybe_add(box_sizing_adjustment)
-                    .get(axis)
-            })
+            .or(minimum.get(axis))
             .or_else(|| self.overflow.get(axis).maybe_into_automatic_min_size())
             .unwrap_or_else(|| {
                 // Automatic minimum size. See https://www.w3.org/TR/css-grid-1/#min-size-auto
@@ -614,12 +657,7 @@ impl GridItem {
             });
 
         // In all cases, the size suggestion is additionally clamped by the maximum size in the affected axis, if it’s definite.
-        // Note: The argument to fit-content() does not clamp the content-based minimum size in the same way as a fixed max track
-        // sizing function.
-        let limit = self.spanned_fixed_track_limit(axis, axis_tracks, inner_node_size.get(axis), &|val, basis| {
-            tree.resolve_calc_value(val, basis)
-        });
-        size.maybe_min(limit)
+        size.maybe_clamp(minimum.get(axis), maximum.get(axis)).maybe_min(limit)
     }
 
     /// Retrieve the item's minimum contribution from the cache or compute it using the provided parameters

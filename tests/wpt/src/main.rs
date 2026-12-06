@@ -14,6 +14,7 @@ use std::{
     collections::HashMap,
     env, fmt, fs,
     io::Cursor,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -434,10 +435,18 @@ pub fn main() -> Result<()> {
     let ahem_font = load_ahem_font(&args.ahem_font, &args.wpt_dir)?;
 
     match args.mode {
-        RunMode::AllCss { filter } => run_css_reftests(&args.wpt_dir, &ahem_font, args.browser_font, filter.as_deref()),
+        RunMode::AllCss { filter } => run_css_reftests(
+            &args.wpt_dir,
+            &ahem_font,
+            args.browser_font,
+            filter.as_deref(),
+            args.failure_images_only,
+            args.chrome_workers,
+        ),
         RunMode::Pair { test, reference } => {
-            let artifacts = ArtifactWriter::prepare()?;
-            let reference_renderer = ChromeReferenceRenderer::start(&args.wpt_dir, &ahem_font, args.browser_font)?;
+            let artifacts = ArtifactWriter::prepare(args.failure_images_only)?;
+            let reference_renderer =
+                ChromeReferenceRenderer::start(&args.wpt_dir, &ahem_font, args.browser_font, NonZeroUsize::MIN)?;
             let html = read_html_document(&test).map_err(|error| error.to_string());
             let relation = html
                 .as_ref()
@@ -756,7 +765,14 @@ pub fn load_ahem_font(explicit_path: &Option<PathBuf>, wpt_dir: &Path) -> Result
     Ok(AhemFont { path, data: Arc::new(data), forced_data: Arc::new(OnceLock::new()) })
 }
 
-pub fn run_css_reftests(wpt_dir: &Path, ahem_font: &AhemFont, browser_font: bool, filter: Option<&str>) -> Result<()> {
+pub fn run_css_reftests(
+    wpt_dir: &Path,
+    ahem_font: &AhemFont,
+    browser_font: bool,
+    filter: Option<&str>,
+    failure_images_only: bool,
+    chrome_workers: NonZeroUsize,
+) -> Result<()> {
     let css_dir = wpt_dir.join("css");
     if !css_dir.is_dir() {
         bail!("CSS test directory not found at {}", css_dir.display());
@@ -769,8 +785,10 @@ pub fn run_css_reftests(wpt_dir: &Path, ahem_font: &AhemFont, browser_font: bool
         bail!("No CSS reftests discovered under {}", css_dir.display());
     }
 
-    let artifacts = ArtifactWriter::prepare()?;
-    let reference_renderer = ChromeReferenceRenderer::start(wpt_dir, ahem_font, browser_font)?;
+    let artifacts = ArtifactWriter::prepare(failure_images_only)?;
+    let chrome_workers = chrome_workers.min(NonZeroUsize::new(tests.len()).unwrap());
+    println!("Starting {chrome_workers} Chrome reference workers...");
+    let reference_renderer = ChromeReferenceRenderer::start(wpt_dir, ahem_font, browser_font, chrome_workers)?;
     let results = run_reftests_in_parallel(&tests, wpt_dir, &artifacts, ahem_font, &reference_renderer)?;
     let passed = results.iter().filter(|result| result.status == TestStatus::Pass).count();
     let failed = results.iter().filter(|result| result.status == TestStatus::Fail).count();
@@ -927,8 +945,8 @@ fn run_reftest_and_save(
             });
         }
     };
-    let actual_image = Some(artifacts.save_image(index, "actual", &actual, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)?);
     let mut references = Vec::with_capacity(reftest.references.len());
+    let mut reference_buffers = Vec::with_capacity(reftest.references.len());
 
     for (reference_index, reference) in reftest.references.iter().enumerate() {
         let fuzzy = match &reference.fuzzy {
@@ -952,7 +970,7 @@ fn run_reftest_and_save(
                 references.push(ReferenceReport {
                     relation: reference.relation,
                     status: TestStatus::Error,
-                    reason: format!("Chrome reference screenshot: {error}"),
+                    reason: format!("Chrome reference screenshot: {error:#}"),
                     difference: None,
                     fuzzy: Some(fuzzy),
                     reference_image: None,
@@ -961,19 +979,8 @@ fn run_reftest_and_save(
                 continue;
             }
         };
-        let image_kind = format!("reference-{:03}", reference_index + 1);
-        let reference_image =
-            Some(artifacts.save_image(index, &image_kind, &reference_buffer, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)?);
         let difference = PixelDifference::between(&actual, &reference_buffer);
-        let difference_kind = format!("difference-{:03}", reference_index + 1);
-        let difference_image = artifacts.save_difference_image(
-            index,
-            &difference_kind,
-            &actual,
-            &reference_buffer,
-            VIEWPORT_WIDTH,
-            VIEWPORT_HEIGHT,
-        )?;
+        reference_buffers.push((reference_index, reference_buffer));
         let equivalent = fuzzy.allows(difference);
         let status = if reference.relation.is_satisfied_by(equivalent) { TestStatus::Pass } else { TestStatus::Fail };
         let reason = format!(
@@ -989,12 +996,36 @@ fn run_reftest_and_save(
             reason,
             difference: Some(difference),
             fuzzy: Some(fuzzy),
-            reference_image,
-            difference_image,
+            reference_image: None,
+            difference_image: None,
         });
     }
 
     let status = aggregate_reftest_status(&references);
+    let actual_image = if artifacts.should_save_images(status) {
+        for (reference_index, buffer) in reference_buffers {
+            let ordinal = reference_index + 1;
+            let report = &mut references[reference_index];
+            report.reference_image = Some(artifacts.save_image(
+                index,
+                &format!("reference-{ordinal:03}"),
+                &buffer,
+                VIEWPORT_WIDTH,
+                VIEWPORT_HEIGHT,
+            )?);
+            report.difference_image = artifacts.save_difference_image(
+                index,
+                &format!("difference-{ordinal:03}"),
+                &actual,
+                &buffer,
+                VIEWPORT_WIDTH,
+                VIEWPORT_HEIGHT,
+            )?;
+        }
+        Some(artifacts.save_image(index, "actual", &actual, VIEWPORT_WIDTH, VIEWPORT_HEIGHT)?)
+    } else {
+        None
+    };
     let reason = match status {
         TestStatus::Pass => {
             "Reference conditions satisfied: at least one match reference matched (when present), and every mismatch reference differed."
@@ -1237,7 +1268,8 @@ pub fn run_reftest_pair(test_path: &Path, reference_path: &Path) -> Result<usize
     let wpt_dir = default_wpt_dir();
     let ahem_font = load_ahem_font(&None, &wpt_dir)?;
     let test = render_reftest_document(test_path, &ahem_font, false)?;
-    let reference = ChromeReferenceRenderer::start(&wpt_dir, &ahem_font, false)?.screenshot(reference_path)?;
+    let reference =
+        ChromeReferenceRenderer::start(&wpt_dir, &ahem_font, false, NonZeroUsize::MIN)?.screenshot(reference_path)?;
     let html = read_html_document(test_path)?;
     let relation =
         reftest_relation_for_reference(&html, &wpt_dir, test_path, reference_path).unwrap_or(ReferenceRelation::Match);
@@ -1782,6 +1814,11 @@ pub fn append_declarations(
 }
 
 pub fn append_declaration(declarations: &mut Vec<Declaration>, property: &Property<'_>, important: bool) -> Result<()> {
+    if let Property::Unparsed(unparsed) = property
+        && let Some(longhands) = parse::intrinsic_flex_longhands(unparsed)
+    {
+        return append_declarations(declarations, &longhands, important);
+    }
     let property_id = property.property_id();
     if let Some(longhand_ids) = property_id.longhands() {
         let mut expanded = Vec::with_capacity(longhand_ids.len());

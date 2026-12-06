@@ -690,7 +690,7 @@ impl FromPercent for MaxTrackSizingFunction {
 }
 impl GummyFitContent for MaxTrackSizingFunction {
     fn fit_content(argument: LengthPercentage) -> Self {
-        Self(CompactLength::fit_content(argument))
+        Self(<CompactLength as GummyFitContent>::fit_content(argument))
     }
 }
 impl FromFr for MaxTrackSizingFunction {
@@ -709,8 +709,13 @@ impl From<LengthPercentageAuto> for MaxTrackSizingFunction {
     }
 }
 impl From<Dimension> for MaxTrackSizingFunction {
+    /// Convert the box-sizing keyword `fit-content` to the grid function `fit-content(100%)`,
+    /// using the available grid size as its limit.
     fn from(input: Dimension) -> Self {
-        Self(input.0)
+        match input.tag() {
+            CompactLength::FIT_CONTENT_TAG => Self::fit_content_percent(1.0),
+            _ => Self(input.0),
+        }
     }
 }
 impl From<MinTrackSizingFunction> for MaxTrackSizingFunction {
@@ -1029,8 +1034,9 @@ impl From<LengthPercentageAuto> for MinTrackSizingFunction {
     }
 }
 impl From<Dimension> for MinTrackSizingFunction {
+    /// A fit-content track has an automatic minimum.
     fn from(input: Dimension) -> Self {
-        Self(input.0)
+        MaxTrackSizingFunction::from(input).into()
     }
 }
 
@@ -1293,7 +1299,8 @@ impl From<LengthPercentageAuto> for TrackSizingFunction {
 }
 impl From<Dimension> for TrackSizingFunction {
     fn from(input: Dimension) -> Self {
-        Self { min: input.into(), max: input.into() }
+        let max = MaxTrackSizingFunction::from(input);
+        Self { min: max.into(), max }
     }
 }
 

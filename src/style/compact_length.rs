@@ -229,6 +229,8 @@ impl CompactLength {
     pub const FIT_CONTENT_PX_TAG: usize = 0b00010111;
     /// The tag indicating a fit-content value with percent limit
     pub const FIT_CONTENT_PERCENT_TAG: usize = 0b00011111;
+    /// The tag indicating a fit-content value
+    pub const FIT_CONTENT_TAG: usize = 0b00111111;
 }
 
 impl CompactLength {
@@ -288,6 +290,16 @@ impl CompactLength {
         Self(CompactLengthInner::from_tag(Self::MAX_CONTENT_TAG))
     }
 
+    /// The size should be the "fit-content" size.
+    /// The size should be computed according to the "fit content" formula:
+    ///     `min(max-content, max(min-content, stretch))`
+    ///    - `min_content` is the [min-content](Self::min_content) size
+    ///    - `max_content` is the [max-content](Self::max_content) size
+    #[inline(always)]
+    pub(crate) const fn fit_content_keyword() -> Self {
+        Self(CompactLengthInner::from_tag(Self::FIT_CONTENT_TAG))
+    }
+
     /// The size should be computed according to the "fit content" formula:
     ///    `max(min_content, min(max_content, limit))`
     /// where:
@@ -316,7 +328,14 @@ impl CompactLength {
         Self(CompactLengthInner::from_val(limit, Self::FIT_CONTENT_PERCENT_TAG))
     }
 
-    /// Get the primary tag
+    /// The low three bits distinguish lengths, percentages, calc handles, auto and content sizes.
+    /// All content sizes share a primary tag and use higher bits for the specific keyword.
+    #[inline(always)]
+    pub(crate) fn primary_tag(self) -> usize {
+        self.tag() & 0b111
+    }
+
+    /// Get the full tag, including the specific content size.
     #[inline(always)]
     pub fn tag(self) -> usize {
         self.0.tag()
@@ -531,6 +550,7 @@ impl<'de> serde::Deserialize<'de> for CompactLength {
                 | CompactLength::FIT_CONTENT_PX_TAG
                 | CompactLength::FIT_CONTENT_PERCENT_TAG
                 | CompactLength::FR_TAG
+                | CompactLength::FIT_CONTENT_TAG
         ) {
             Ok(value)
         } else {

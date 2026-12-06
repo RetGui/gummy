@@ -37,6 +37,14 @@ impl<T> Size<T> {
             AbsoluteAxis::Vertical => self.height,
         }
     }
+
+    /// Replace one physical dimension, keeping the other dimension unchanged.
+    pub(crate) fn with_abs(self, axis: AbsoluteAxis, value: T) -> Self {
+        match axis {
+            AbsoluteAxis::Horizontal => Self { width: value, ..self },
+            AbsoluteAxis::Vertical => Self { height: value, ..self },
+        }
+    }
 }
 
 impl<T: Add> Rect<T> {

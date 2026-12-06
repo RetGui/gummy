@@ -1,9 +1,9 @@
 //! Helper trait to calculate dimensions during layout resolution
 
+use crate::CompactLength;
 use crate::geometry::{Rect, Size};
 use crate::style::{Dimension, LengthPercentage, LengthPercentageAuto};
 use crate::style_helpers::GummyZero;
-use crate::CompactLength;
 
 /// Trait to encapsulate behaviour where we need to resolve from a
 /// potentially context-dependent size or dimension into
@@ -59,13 +59,12 @@ impl MaybeResolve<Option<f32>, Option<f32>> for Dimension {
     ///
     /// Can return `None`
     fn maybe_resolve(self, context: Option<f32>, calc: impl Fn(*const (), f32) -> f32) -> Option<f32> {
-        match self.0.tag() {
-            CompactLength::AUTO_TAG => None,
+        match self.0.primary_tag() {
             CompactLength::LENGTH_TAG => Some(self.0.value()),
             CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
             #[cfg(feature = "calc")]
-            _ if self.0.is_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
-            _ => unreachable!(),
+            CompactLength::CALC_TAG => context.map(|dim| calc(self.0.calc_value(), dim)),
+            _ => None,
         }
     }
 }

@@ -1,9 +1,11 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
@@ -18,9 +20,11 @@ use tokio::runtime::{Builder, Runtime};
 use url::Url;
 use vello_cpu::Pixmap;
 
-use crate::{AhemFont, VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
+use crate::{AhemFont, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, skip};
 
 const REFERENCE_READY_TIMEOUT_MS: usize = 10_000;
+const REFERENCE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const REFERENCE_CACHE_ENTRIES: usize = 512;
 const AHEM_FONT_ROUTE: &str = "__gummy__/Ahem.ttf";
 const FONT_STYLE_OVERRIDE_SCRIPT: &str = r#"
     const namespace = document.documentElement.namespaceURI;
@@ -106,26 +110,30 @@ const BORDER_STYLE_OVERRIDE_SCRIPT: &str = r#"
 "#;
 
 pub struct ChromeReferenceRenderer {
-    state: Mutex<ChromeSession>,
+    sessions: Mutex<Vec<ChromeSession>>,
+    session_available: Condvar,
+    cache: Mutex<ReferenceCache>,
     _server: WptHttpServer,
     browser_font: bool,
 }
 
 impl ChromeReferenceRenderer {
-    pub fn start(wpt_dir: &Path, ahem_font: &AhemFont, browser_font: bool) -> Result<Self> {
+    pub fn start(wpt_dir: &Path, ahem_font: &AhemFont, browser_font: bool, workers: NonZeroUsize) -> Result<Self> {
         let forced_ahem = (!browser_font).then(|| ahem_font.forced_data()).transpose()?;
         let original_ahem = browser_font.then(|| ahem_font.original_data());
         let server = WptHttpServer::start(wpt_dir, forced_ahem, original_ahem)?;
-        let runtime = Builder::new_current_thread().enable_all().build().context("failed to create Tokio runtime")?;
-        let client = runtime
-            .block_on(connect_to_chrome(browser_font))
-            .context("failed to start a managed ChromeDriver session")?;
-        if let Err(error) = runtime.block_on(configure_viewport(&client)) {
-            let _ = runtime.block_on(client.quit());
-            return Err(error).context("failed to configure Chrome's reference-test viewport");
-        }
-
-        Ok(Self { state: Mutex::new(ChromeSession { client: Some(client), runtime }), _server: server, browser_font })
+        let sessions = (1..=workers.get())
+            .map(|worker| {
+                ChromeSession::start(browser_font).with_context(|| format!("failed to start Chrome worker {worker}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            sessions: Mutex::new(sessions),
+            session_available: Condvar::new(),
+            cache: Mutex::new(ReferenceCache::default()),
+            _server: server,
+            browser_font,
+        })
     }
 
     pub fn browser_font(&self) -> bool {
@@ -134,30 +142,128 @@ impl ChromeReferenceRenderer {
 
     pub fn screenshot(&self, path: &Path) -> Result<Vec<u8>> {
         let url = self._server.url_for(path)?;
-        let state = self.state.lock().map_err(|_| anyhow!("Chrome reference renderer lock was poisoned"))?;
-        let client = state.client.as_ref().ok_or_else(|| anyhow!("Chrome reference session is closed"))?;
-        let png = state
-            .runtime
-            .block_on(capture_reference(client, url.as_str(), self.browser_font))
-            .with_context(|| format!("failed to capture Chrome screenshot of {}", path.display()))?;
+        let cached = self.cached_screenshot(&url)?;
+        let png = match cached {
+            Some(png) => png,
+            None => self.capture_screenshot(url, path)?,
+        };
         screenshot_rgba(&png, path)
     }
-}
 
-impl Drop for ChromeReferenceRenderer {
-    fn drop(&mut self) {
-        let Ok(state) = self.state.get_mut() else {
-            return;
-        };
-        if let Some(client) = state.client.take() {
-            let _ = state.runtime.block_on(client.quit());
+    fn cached_screenshot(&self, url: &Url) -> Result<Option<Arc<[u8]>>> {
+        Ok(self.cache.lock().map_err(|_| anyhow!("Chrome reference cache lock was poisoned"))?.get(url))
+    }
+
+    fn capture_screenshot(&self, url: Url, path: &Path) -> Result<Arc<[u8]>> {
+        let lock_error = |_| anyhow!("Chrome worker pool lock was poisoned");
+        let idle = self.sessions.lock().map_err(lock_error)?;
+        let mut idle = self.session_available.wait_while(idle, |idle| idle.is_empty()).map_err(lock_error)?;
+        let mut session = idle.pop().expect("a Chrome worker is available");
+        drop(idle);
+
+        // A reference might have been captured while this worker was waiting for a session.
+        let result = self.capture_if_uncached(&mut session, url, path);
+
+        self.sessions.lock().map_err(lock_error)?.push(session);
+        self.session_available.notify_one();
+        result
+    }
+
+    fn capture_if_uncached(&self, session: &mut ChromeSession, url: Url, path: &Path) -> Result<Arc<[u8]>> {
+        if let Some(png) = self.cached_screenshot(&url)? {
+            return Ok(png);
         }
+        let png: Arc<[u8]> = session
+            .screenshot(&url, self.browser_font)
+            .with_context(|| format!("failed to capture Chrome screenshot of {}", path.display()))?
+            .into();
+        // References that need scripts or other unsupported browser features get a fresh capture.
+        if skip::reason_for_reference(path).is_none() {
+            self.cache
+                .lock()
+                .map_err(|_| anyhow!("Chrome reference cache lock was poisoned"))?
+                .insert(url, Arc::clone(&png));
+        }
+        Ok(png)
     }
 }
 
 struct ChromeSession {
     client: Option<WebDriver>,
     runtime: Runtime,
+}
+
+impl ChromeSession {
+    fn start(browser_font: bool) -> Result<Self> {
+        let runtime = Builder::new_current_thread().enable_all().build().context("failed to create Tokio runtime")?;
+        let client = runtime.block_on(connect_to_chrome(browser_font))?;
+        Ok(Self { client: Some(client), runtime })
+    }
+
+    fn screenshot(&mut self, url: &Url, browser_font: bool) -> Result<Vec<u8>> {
+        let first_error = match self.capture_once(url, browser_font) {
+            Ok(png) => return Ok(png),
+            Err(error) => error,
+        };
+        self.capture_once(url, browser_font)
+            .with_context(|| format!("Chrome capture failed ({first_error:#}); retry with a fresh session also failed"))
+    }
+
+    fn capture_once(&mut self, url: &Url, browser_font: bool) -> Result<Vec<u8>> {
+        let client = match &mut self.client {
+            Some(client) => client,
+            empty => empty.insert(self.runtime.block_on(connect_to_chrome(browser_font))?),
+        };
+        let result = self.runtime.block_on(capture_reference(client, url.as_str(), browser_font));
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    fn close(&mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = self.runtime.block_on(client.quit());
+        }
+    }
+}
+
+impl Drop for ChromeSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Shared cache of compressed screenshots, ordered least to most recently used.
+#[derive(Default)]
+struct ReferenceCache {
+    entries: VecDeque<(Url, Arc<[u8]>)>,
+    bytes: usize,
+}
+
+impl ReferenceCache {
+    fn get(&mut self, url: &Url) -> Option<Arc<[u8]>> {
+        let index = self.entries.iter().position(|(key, _)| key == url)?;
+        let entry = self.entries.remove(index)?;
+        let png = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(png)
+    }
+
+    fn insert(&mut self, url: Url, png: Arc<[u8]>) {
+        if png.len() > REFERENCE_CACHE_BYTES {
+            return;
+        }
+        if self.get(&url).is_some() {
+            return;
+        }
+        while self.bytes + png.len() > REFERENCE_CACHE_BYTES || self.entries.len() >= REFERENCE_CACHE_ENTRIES {
+            let (_, evicted) = self.entries.pop_front().expect("reference cache is empty");
+            self.bytes -= evicted.len();
+        }
+        self.bytes += png.len();
+        self.entries.push_back((url, png));
+    }
 }
 
 async fn connect_to_chrome(browser_font: bool) -> Result<WebDriver> {
@@ -176,10 +282,16 @@ async fn connect_to_chrome(browser_font: bool) -> Result<WebDriver> {
     if !browser_font {
         capabilities.add_arg("--enable-blink-features=NoFontAntialiasing")?;
     }
-    Ok(WebDriver::managed(capabilities)
+    let client = WebDriver::managed(capabilities)
         .driver_binary(BrowserKind::Chrome, "chromedriver")
         .ready_timeout(Duration::from_secs(10))
-        .await?)
+        .await
+        .context("failed to start ChromeDriver")?;
+    if let Err(error) = configure_viewport(&client).await {
+        let _ = client.quit().await;
+        return Err(error).context("failed to configure Chrome's reference-test viewport");
+    }
+    Ok(client)
 }
 
 async fn configure_viewport(client: &WebDriver) -> Result<()> {
@@ -485,6 +597,34 @@ fn mime_type(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Chrome and ChromeDriver"]
+    fn recovers_a_lost_chrome_session_during_reference_capture() -> Result<()> {
+        let mut session = ChromeSession::start(true)?;
+        session.runtime.block_on(session.client.as_ref().unwrap().close_window())?;
+        let url = Url::parse("data:text/html,<body style='background:green'>")?;
+        let png = session.screenshot(&url, true)?;
+        let rgba = screenshot_rgba(&png, Path::new("green reference"))?;
+        assert_eq!(&rgba[..4], &[0, 128, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn reference_cache_reuses_recent_screenshots_and_evicts_oldest() {
+        let url = |index| Url::parse(&format!("http://localhost/css/{index}.html")).unwrap();
+        let png: Arc<[u8]> = Arc::from([1, 2, 3]);
+        let mut cache = ReferenceCache::default();
+        for index in 0..REFERENCE_CACHE_ENTRIES {
+            cache.insert(url(index), Arc::clone(&png));
+        }
+
+        assert!(Arc::ptr_eq(&cache.get(&url(0)).unwrap(), &png));
+        cache.insert(url(REFERENCE_CACHE_ENTRIES), Arc::clone(&png));
+        assert!(cache.get(&url(1)).is_none());
+        assert!(cache.get(&url(0)).is_some());
+        assert_eq!(cache.bytes, REFERENCE_CACHE_ENTRIES * png.len());
+    }
 
     #[test]
     fn request_paths_are_decoded_and_confined() {

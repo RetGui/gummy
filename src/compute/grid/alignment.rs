@@ -224,20 +224,21 @@ pub(super) fn align_and_position_item(
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
 
-    let inherent_size = style
-        .size()
+    let [preferred, minimum, maximum] = [style.size(), style.min_size(), style.max_size()];
+    let has_intrinsic = [preferred, minimum, maximum]
+        .iter()
+        .any(|size| size.width.is_content_sized() || size.height.is_content_sized());
+    let mut inherent_size = preferred
         .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
         .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
-    let min_size = style
-        .min_size()
+    let mut min_size = minimum
         .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
         .maybe_add(box_sizing_adjustment)
         .or(padding_border_size.map(Some))
         .maybe_max(padding_border_size)
         .maybe_apply_aspect_ratio(aspect_ratio);
-    let max_size = style
-        .max_size()
+    let mut max_size = maximum
         .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
         .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
@@ -250,14 +251,18 @@ pub(super) fn align_and_position_item(
         horizontal: resolve_grid_justify_self_alignment(
             justify_self,
             container_alignment_styles.justify_items,
-            if inherent_size.width.is_some() { JustifySelf::START } else { JustifySelf::STRETCH },
+            if inherent_size.width.is_some() || preferred.width.is_content_sized() {
+                JustifySelf::START
+            } else {
+                JustifySelf::STRETCH
+            },
             item_direction,
             direction,
         ),
         vertical: resolve_grid_self_alignment(
             align_self,
             container_alignment_styles.align_items,
-            if inherent_size.height.is_some() || aspect_ratio.is_some() {
+            if inherent_size.height.is_some() || preferred.height.is_content_sized() || aspect_ratio.is_some() {
                 AlignSelf::START
             } else {
                 AlignSelf::STRETCH
@@ -272,6 +277,7 @@ pub(super) fn align_and_position_item(
     // resolve against the WIDTH of the grid area.
     let margin =
         style.margin().map(|margin| margin.resolve_to_option(grid_area_size.width, |val, basis| tree.calc(val, basis)));
+    drop(style);
 
     let grid_area_minus_item_margins_size = Size {
         width: grid_area_size.width.maybe_sub(margin.left).maybe_sub(margin.right),
@@ -304,6 +310,24 @@ pub(super) fn align_and_position_item(
         None
     });
 
+    if has_intrinsic {
+        let mut available = grid_area_size;
+        available.height -= baseline_shim;
+        if position == Position::Absolute {
+            available.width = available.width.maybe_sub(inset_horizontal.start).maybe_sub(inset_horizontal.end);
+            available.height = available.height.maybe_sub(inset_vertical.start).maybe_sub(inset_vertical.end);
+        }
+        let known = Size { width: width.filter(|_| preferred.width.is_auto()), height: None };
+        crate::compute::common::resolve_shrink_to_fit_intrinsic_sizes(
+            tree,
+            node,
+            grid_area_size.map(Some),
+            available.map(AvailableSpace::Definite),
+            known,
+            [&mut inherent_size, &mut min_size, &mut max_size],
+        );
+    }
+    let width = inherent_size.width.or(width);
     // Reapply aspect ratio after stretch and absolute position width adjustments
     let Size { width, height } = Size { width, height: inherent_size.height }.maybe_apply_aspect_ratio(aspect_ratio);
 
@@ -335,8 +359,6 @@ pub(super) fn align_and_position_item(
     let Size { width, height } = Size { width, height }.maybe_clamp(min_size, max_size);
 
     // Layout node
-    drop(style);
-
     let size = if position == Position::Absolute && (width.is_none() || height.is_none()) {
         tree.measure_child_size_both(
             node,
